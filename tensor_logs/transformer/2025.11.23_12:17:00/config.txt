@@ -1,0 +1,11 @@
+{
+    "epochs": 30,
+    "batch_size": 512,
+    "learning_rate": 0.001,
+    "l2_reg": 0.001,
+    "hidden_dim": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "rates_w": 5.0,
+    "thrust_w": 1.0
+}

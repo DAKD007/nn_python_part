@@ -7,7 +7,7 @@ import utils
 import datetime
 
 # ===============================
-# 📁 DATA
+#  DATA
 # ===============================
 folder_path = "/home/horna/catkin_ws/src/my_controller/data/"
 train_dataset_file1 = "dataset.csv"
@@ -18,7 +18,7 @@ val_dataset_file2 = "dataset_speed1.csv"
 
 
 # ===============================
-# 🔧 KONFIGURACE
+#  KONFIGURACE
 # ===============================
 CONFIG = {
     "epochs": 30, 
@@ -44,12 +44,12 @@ Train MSE: 0.263560, Val MSE: 0.276857
     "batch_size": 128,
     "learning_rate": 1e-3,
     "l2_reg": 2e-1,
-    "hidden_layers": [32, 32, 16] #[64, 512, 512, 256, 64]
+    "hidden_layers": [32, 32, 16]
 }
 Train MSE: 0.273266, Val MSE: 0.293786'''
 
 # ===============================
-# 🧠 MODEL
+#  MODEL
 # ===============================
 class UAVNet(nn.Module):
     def __init__(self, input_dim=7, hidden_layers=None, output_dim=3):
@@ -74,7 +74,7 @@ class UAVNet(nn.Module):
 
 
 # ===============================
-# 📦 DATASET
+#  DATASET
 # ===============================
 class UAVDataset(Dataset):
     def __init__(self, data):
@@ -92,7 +92,7 @@ class UAVDataset(Dataset):
 
 
 # ===============================
-# 🚀 TRAIN FUNKCE
+#  TRAIN FUNKCE
 # ===============================
 def train_model(cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -105,7 +105,7 @@ def train_model(cfg):
     val_data_1 = utils.load_data(folder_path + val_dataset_file1, device)
     val_data_2 = utils.load_data(folder_path + val_dataset_file2, device)
 
-    # Spojení datasetů (pomocí torch.cat)
+    # Spojení datasetů
     train_data = utils.UAVData(
         timestamp=torch.cat([train_data_1.timestamp, train_data_2.timestamp, train_data_3.timestamp]),
         velocity_commands=torch.cat([train_data_1.velocity_commands, train_data_2.velocity_commands, train_data_3.velocity_commands]),
@@ -215,11 +215,11 @@ def train_model(cfg):
                 f"Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f} | "
                 f"Train MSE: {avg_train_mse:.6f}, Val MSE: {avg_val_mse:.6f}")
 
-    # ✅ uložit model
+    # uložit model
     torch.save(model.state_dict(), "uavnet_fast.pth")
     print("✅ Model uložen do 'uavnet_fast.pth'")
 
-    # 📊 Graf
+    # Graf
     plt.figure(figsize=(12, 5))
 
     # Loss
@@ -249,7 +249,7 @@ def train_model(cfg):
 
 
 # ===============================
-# 🧩 MAIN
+#  MAIN
 # ===============================
 if __name__ == "__main__":
     model = train_model(CONFIG)
