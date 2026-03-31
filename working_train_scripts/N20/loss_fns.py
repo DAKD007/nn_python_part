@@ -4,36 +4,6 @@ import math
 
 
 # ===============================
-#  CUSTOM LOSS (MSE + SymLog)
-# ===============================
-class CombinedLoss_SymLog(nn.Module):
-    def __init__(self, rate_weight=1.0, thrust_weight=1.0):
-        super().__init__()
-        self.rate_weight = rate_weight
-        self.thrust_weight = thrust_weight
-        self.mse = nn.MSELoss()
-
-    def symlog(self, x):
-        # Symmetric Log: sign(x) * log(|x| + 1)
-        # Handles 0, handles negatives, handles large values.
-        # This keeps the shape but compresses huge values.
-        return torch.sign(x) * torch.log(torch.abs(x) + 1.0)
-
-    def forward(self, pred_rates, target_rates, pred_thrust, target_thrust):
-        # 1. Thrust Loss (MSE on raw values, since Softplus ensures positivity)
-        # Thrust is large in comparison to rates (0-30), so MSE works fine.
-        loss_thrust = self.mse(pred_thrust, target_thrust)
-
-        # 2. Rates Loss (SymLog MSE)
-        # Apply SymLog to BOTH prediction and target before MSE
-        # This equalizes the playing field for small vs large rates
-        rates_log_pred = self.symlog(pred_rates)
-        rates_log_target = self.symlog(target_rates)
-        loss_rates = self.mse(rates_log_pred, rates_log_target)
-
-        return self.thrust_weight * loss_thrust + self.rate_weight * loss_rates
-    
-# ===============================
 #  CUSTOM LOSS (MSE + Soft-Relative)
 # ===============================
 class CombinedLoss_SoftRelative(nn.Module):
