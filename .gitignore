@@ -1,0 +1,22 @@
+# Ignore Python cache directories anywhere in the project
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Ignore my specific folders (replace these with your actual folder names)
+DAgger_models_notWorking/
+simple_output_OLD/
+tensor_logs/
+
+# Ignore all PyTorch model files or datasets
+*.pt
+
+# Ignore all SVG/png image files
+*.svg
+*.png
+
+# Ignore all HTML files
+*.html
+
+# Ignore all csv files
+*.csv
