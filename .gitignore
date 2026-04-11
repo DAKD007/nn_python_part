@@ -8,8 +8,11 @@ DAgger_models_notWorking/
 simple_output_OLD/
 tensor_logs/
 
-# Ignore all PyTorch model files or datasets
+# Ignore all PyTorch/onnx model files or datasets
 *.pt
+*.pth
+*.onnx
+.*data
 
 # Ignore all SVG/png image files
 *.svg
