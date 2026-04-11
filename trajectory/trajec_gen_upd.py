@@ -24,14 +24,14 @@ CONFIG = {
         "max": 15,
     },
     "z_change": {
-        "up": (0.3, 3),
-        "down": (0.3, 3),
-        "flat": (-0.1, 0.1),
+        "up": (0.3, 5),
+        "down": (0.3, 5),
+        "flat": (-0.0, 0.0),
     },
     "z_trend_probabilities": {
-        "up": 0.15,
-        "down": 0.15,
-        "flat": 0.7,
+        "up": 0.0, #0.15
+        "down": 0.0, #0.15
+        "flat": 1.0, #0.7
     },
 
     # ===== ALTITUDE INTERPOLATION =====
@@ -69,21 +69,21 @@ CONFIG = {
         "angle_min": 0.5,
         "angle_max": 5.2,
         "radius_min": 0.5,
-        "radius_max": 8,
+        "radius_max": 12,
     },
 
     # ===== EIGHT =====
     "eight": {
         "resolution": 10,
         "size_min": 2.0,
-        "size_max": 10,
+        "size_max": 15,
     },
 
     # ===== SPIRAL =====
     "spiral": {
         "resolution": 15,
         "radius_min": 0.4,
-        "radius_max": 10,
+        "radius_max": 15,
         "turns_min": 0.4,
         "turns_max": 3,
     },
@@ -287,7 +287,7 @@ def generate_smooth_z(num_points, cfg, start_z=None):
 # -----------------------------
 
 def generate_agile_trajectory(cfg):
-    x, y, z = 10.0, 15.0, 3.0
+    x, y, z = 0.0, 0.0, 15.0
     all_x, all_y = [], []
     sequence = []
 

@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import os
 import torch
+import math
 
 # ==============================================================================
 # DATA STRUCTURES
@@ -33,70 +34,11 @@ class CompStruct:
         self.b_rates_out = b_rates_out.cpu().numpy()
         self.thrust_out = thrust_out.item()
 
-# Old loading, only supported one folder apth
-'''def load_and_prep_multiple_datasets(filepaths):
-    folder_path = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
-    all_datasets = {}
 
-    for filepath in filepaths:
-        full_path = os.path.join(folder_path, filepath)
-        if not os.path.exists(full_path):
-            print(f"Error: {filepath} not found! Stopping...")
-            return
-            
-        module = torch.jit.load(full_path)
+def load_and_prep_multiple_datasets(filepaths, config_dict=None):
+    if config_dict is None:
+        config_dict = {}
         
-        data = {}
-        for name, param in module.named_parameters(recurse=False):
-            data[name] = param
-        for name, buffer in module.named_buffers(recurse=False):
-            data[name] = buffer
-        
-        try:
-            cur_state_tensor = data["cur_state"]
-            ref_state_tensor = data["ref_state"]
-            low_t_tensor = data["low_thrust_flag"]
-            high_t_tensor = data["high_thrust_flag"]
-            high_r_tensor = data.get("body_rates_flag", data.get("nody_rates_flag"))
-            
-            comput_time_tensor = data["comput_time"]
-            b_rates_out_tensor = data.get("b_rates_out", data.get("body_rates_out"))
-            thrust_out_tensor = data["thrust_out"]
-                
-        except KeyError as e:
-            print(f"\n[!] Error loading '{filepath}'. Available keys: {list(data.keys())}")
-            raise e
-            
-        N = cur_state_tensor.shape[0]
-        file_trajectory = []
-        
-        for i in range(N):
-            struct = CompStruct(
-                cur_state_tensor[i], ref_state_tensor[i],
-                low_t_tensor[i], high_t_tensor[i], high_r_tensor[i],
-                comput_time_tensor[i], b_rates_out_tensor[i], thrust_out_tensor[i]
-            )
-            file_trajectory.append(struct)
-            
-        all_datasets[filepath] = file_trajectory
-
-    if not all_datasets:
-        raise FileNotFoundError("No valid dataset files found!")
-        
-    return all_datasets
-    
-    
-    
-def get_core_name(filename):
-    parts = filename.split('_')
-    if len(parts) > 2:
-        core = parts[2]
-        return "NMPC" if core.lower() == "nmpc" else core
-    return filename'''
-
-
-
-def load_and_prep_multiple_datasets(filepaths):
     default_folder_path = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
     all_datasets = {}
 
@@ -104,8 +46,6 @@ def load_and_prep_multiple_datasets(filepaths):
         # Expand the tilde (~) if it exists in the path
         expanded_path = os.path.expanduser(filepath)
         
-        # If the path has directory separators, treat it as a specific path.
-        # Otherwise, assume it's just a filename in the default folder.
         if os.path.dirname(expanded_path):
             full_path = expanded_path
         else:
@@ -124,8 +64,9 @@ def load_and_prep_multiple_datasets(filepaths):
             data[name] = buffer
         
         try:
-            cur_state_tensor = data["cur_state"]
-            ref_state_tensor = data["ref_state"]
+            # .clone() ensures we don't accidentally modify the source model buffers
+            cur_state_tensor = data["cur_state"].clone()
+            ref_state_tensor = data["ref_state"].clone()
             low_t_tensor = data["low_thrust_flag"]
             high_t_tensor = data["high_thrust_flag"]
             high_r_tensor = data.get("body_rates_flag", data.get("nody_rates_flag"))
@@ -137,7 +78,34 @@ def load_and_prep_multiple_datasets(filepaths):
         except KeyError as e:
             print(f"\n[!] Error loading '{full_path}'. Available keys: {list(data.keys())}")
             raise e
-            
+
+        # Extract config values
+        ds_config = config_dict.get(filepath, {})
+        shift_vals = ds_config.get("shift", [0.0, 0.0, 0.0])
+        cut_steps = ds_config.get("cut", 0)
+
+        # ==========================================================
+        # 1. APPLY CUT (Discard initial steps)
+        # ==========================================================
+        if cut_steps > 0:
+            cur_state_tensor = cur_state_tensor[cut_steps:]
+            ref_state_tensor = ref_state_tensor[cut_steps:]
+            low_t_tensor = low_t_tensor[cut_steps:]
+            high_t_tensor = high_t_tensor[cut_steps:]
+            high_r_tensor = high_r_tensor[cut_steps:]
+            comput_time_tensor = comput_time_tensor[cut_steps:]
+            b_rates_out_tensor = b_rates_out_tensor[cut_steps:]
+            thrust_out_tensor = thrust_out_tensor[cut_steps:]
+
+        # ==========================================================
+        # 2. APPLY POSITIONAL SHIFT
+        # ==========================================================
+        if any(v != 0.0 for v in shift_vals):
+            shift_tensor = torch.tensor(shift_vals, device=cur_state_tensor.device, dtype=cur_state_tensor.dtype)
+            cur_state_tensor[:, IDX.POS] += shift_tensor
+            ref_state_tensor[:, IDX.POS] += shift_tensor
+
+        # Build trajectory objects from the remaining, shifted data
         N = cur_state_tensor.shape[0]
         file_trajectory = []
         
@@ -179,16 +147,16 @@ ARROW_SIZE_3D = 0.2
 ARROW_SCALE_2D = 50     
 
 HOVER_THRESHOLD = 0.0005
-HOVER_MAX_GAP = 1000            
-HOVER_FORCE_START_STEPS = 1000  
-HOVER_PAD_STEPS_START = 150
-HOVER_PAD_STEPS_END = 300
+HOVER_MAX_GAP = 1000           
+HOVER_FORCE_START_STEPS = 1
+HOVER_PAD_STEPS_START = 100
+HOVER_PAD_STEPS_END = 350
 
 # --- METRIC SMOOTHING CONFIGS ---
-COMP_MEDIAN_WINDOW = 55
+COMP_MEDIAN_WINDOW = 23
 
 SMOOTH_ERROR = True
-ERROR_MEDIAN_WINDOW = 5
+ERROR_MEDIAN_WINDOW = 11
 
 SMOOTH_THRUST = True
 THRUST_MEDIAN_WINDOW = 11
@@ -197,7 +165,7 @@ SMOOTH_BRATES = True
 BRATES_MEDIAN_WINDOW = 11
 # --------------------------------
 
-MARKER_SIZE_3D = 1      
+MARKER_SIZE_3D = 4      
 MARKER_SIZE_2D = 30     
 
 COLORS_2D = ['red', 'green', 'orange', 'purple']
@@ -205,7 +173,23 @@ COLOR_LOW_T = 'cyan'
 COLOR_HIGH_T = 'red'
 COLOR_HIGH_R = 'orange'
 
-file_list = ["compGazebo_1_nmpc_4g.pt", "compGazebo_1_simpState_4g.pt", "~/python_wsc/nn_project/helpers/compGazebo_1_simpStateBag_Xg.pt"]
+# Define file paths as keys.
+# "shift": [x, y, z] spatial translation
+# "cut": Number of initial steps (rows) to completely discard
+DATASET_CONFIG = {
+    "~/python_wsc/nn_project/helpers/compRealFlight_1_NMPCRealFlight_4g.pt": 
+    {
+        "shift": [0.0, 0.0, 0.0], 
+        "cut": 0
+    },
+    "~/python_wsc/nn_project/helpers/compRealFlight_1_simpRealFlight_4g.pt": 
+    {
+        "shift": [0.0, 0.0, 0.0], 
+        "cut": 0
+    }
+}
+
+file_list = list(DATASET_CONFIG.keys())
 
 # ==============================================================================
 # DATA EXTRACTION & MATCHING
@@ -263,7 +247,7 @@ def format_ranges(indices):
         
     return ", ".join(ranges)
 
-datasets = load_and_prep_multiple_datasets(file_list)
+datasets = load_and_prep_multiple_datasets(file_list, DATASET_CONFIG)
 print("Datasets loaded...")
 
 filenames = list(datasets.keys())
@@ -381,11 +365,11 @@ print("Data matched via reference spatial distance and errors calculated...")
 print("\n=== Hover / Non-Moving Indices ===")
 
 m_hover_idx = np.where(~m_moving)[0]
-print(f"{master_name} -> idxs: {format_ranges(m_hover_idx)} are non moving")
+print(f"{master_name} (len={len(m_moving)}) -> idxs: {format_ranges(m_hover_idx)} are non moving")
 
 for name, data in approx_data.items():
     a_hover_idx = np.where(~data['moving'])[0]
-    print(f"{name} -> idxs: {format_ranges(a_hover_idx)} are non moving")
+    print(f"{name} (len={len(data['moving'])}) -> idxs: {format_ranges(a_hover_idx)} are non moving")
 
 print("==================================\n")
 

@@ -321,37 +321,43 @@ def train_model(cfg):
     
     print(f"Data Prep Complete. Train Samples: {len(train_dataset)}")
 
-    # ADDED
     # ==========================================
     #  GENERATE KHADAS NPU CALIBRATION DATA
     # ==========================================
-    print("\n--- Generating NPU Calibration Data ---")
-    num_calib_samples = cfg.get("npu_calib_samples", 500)
+    print("\n--- Generating NPU Calibration Data (Synthetic Min-1 / Max+1) ---")
     
-    # Save to a folder named 'calibration' inside your log_dir
     calib_dir = os.path.join(log_dir, "calibration")
     os.makedirs(calib_dir, exist_ok=True)
-    
-    # Save the text file inside the same calibration folder
     txt_path = os.path.join(calib_dir, "dataset.txt")
     
-    max_samples = min(num_calib_samples, len(train_dataset))
+    inputs = train_dataset.inputs
     
+    # 1. Find the global minimums and maximums for each feature across the dataset
+    # torch.min/max with dim=0 returns a tuple of (values, indices), so we take [0]
+    min_vals = torch.min(inputs, dim=0)[0]
+    max_vals = torch.max(inputs, dim=0)[0]
+    
+    # 2. Subtract/Add 1 and reshape to (1, input_dim) to match expected batch size
+    min_tensor = (min_vals - 1.0).unsqueeze(0).cpu().numpy().astype(np.float32)
+    max_tensor = (max_vals + 1.0).unsqueeze(0).cpu().numpy().astype(np.float32)
+    
+    synthetic_samples = [min_tensor, max_tensor]
+    
+    # 3. Save the synthetic files
     with open(txt_path, "w") as f:
-        for i in range(max_samples):
-            # Convert single sample to float32 numpy array
-            sample_tensor = train_dataset.inputs[i].cpu().numpy().astype(np.float32)
-            
-            # Save the .npy file locally
-            npy_name = f"input_{i}.npy"
+        for save_idx, sample_tensor in enumerate(synthetic_samples):
+            npy_name = f"input_{save_idx}.npy"
             npy_path = os.path.join(calib_dir, npy_name)
             np.save(npy_path, sample_tensor)
             
-            # Write the portable relative path for the NPU SDK
-            f.write(f"./calibration/{npy_name}\n")
+            # Use absolute paths to prevent Pegasus silent failures
+            absolute_npy_path = os.path.abspath(npy_path)
+            f.write(f"{absolute_npy_path}\n")
             
-    print(f"Saved {max_samples} normalized calibration samples to: {calib_dir}")
+    print(f"Saved 2 synthetic calibration samples (Min-1, Max+1) to: {calib_dir}")
+    print(f"Dataset text file saved with ABSOLUTE paths at: {os.path.abspath(txt_path)}")
 
+    
     # 6. SETUP MODEL & LOSS
     model = UAVNet(
         input_dim=train_dataset.inputs.shape[1], 
@@ -523,6 +529,6 @@ if __name__ == "__main__":
         "thrust_w": 1.0,
         "rel_scale": 0.01,
         "rel_weight": 0.0,
-        "npu_calib_samples": 500
+        "npu_calib_samples": 2
     }
     model = train_model(CONFIG)

@@ -11,13 +11,13 @@ CONFIG = {
     
     # Define how much to shift each axis (in meters)
     "shift": {
-        "x": 5.0,   # Shifts X
-        "y": 0.0,   # Leaves Y
-        "z": 5.0    # Shifts Z
+        "x": -10.0,   # Shifts X
+        "y": -15.0,   # Leaves Y
+        "z": 12.0    # Shifts Z
     },
 
     # Define rotation around the Z axis (in degrees), centered on the starting waypoint
-    "rotation_z_deg": 90.0
+    "rotation_z_deg": -45.0
 }
 
 # -----------------------------

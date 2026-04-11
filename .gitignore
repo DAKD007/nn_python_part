@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Ignore my specific folders (replace these with your actual folder names)
+# Ignore folders
 DAgger_models_notWorking/
 simple_output_OLD/
 tensor_logs/

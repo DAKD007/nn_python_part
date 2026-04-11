@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "shifted_waypoints_comp_1.txt",
+    "input_file": "waypoints_real_1.txt",
     "line_color": "red"  # You can use standard color names or hex codes (e.g., "#FF5733")
 }
 

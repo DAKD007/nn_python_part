@@ -89,10 +89,18 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
             thrusts_out.append(0.0)
             b_rates_out.append([0.0, 0.0, 0.0])
 
-        # 5. Violation Flags (Placeholders since they aren't in the new msg definition)
-        low_t.append(0)
-        high_t.append(0)
-        high_r.append(0)
+        # 5. Violation Flags
+        # Safely check if the new fields exist (for backward compatibility with old bags)
+        # Assuming that if one of the flags exist they all do...
+        if hasattr(msg, 'low_thrust_flag'):
+            low_t.append(int(msg.low_thrust_flag))
+            high_t.append(int(msg.high_thrust_flag))
+            high_r.append(int(msg.high_rates_flag))
+        else:
+            # Fallback for older rosbags that don't have these fields
+            low_t.append(0)
+            high_t.append(0)
+            high_r.append(0)
 
     bag.close()
 
@@ -136,7 +144,7 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
 
 # Example Usage:
 convert_rosbag_to_dataset(
-    "~/rosbags/simulation/2_2026_03_31_20_46_10/_2026-03-31-20-46-29.bag", 
-    "/uav1/control_manager/controller_module/Telemetry", 
-    "converted_data_1.pt"
+    "~/bag_files/real_flights/87_2026_04_02_08_26_54_nmpc_2g/_2026-04-02-08-27-30.bag", 
+    "/uav59/control_manager/controller_module/Telemetry", #uav1 for simulation uav59 for real flights
+    "compRealFlight_1_NMPCRealFlight_2g.pt"
 )
