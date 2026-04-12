@@ -12,7 +12,7 @@ tensor_logs/
 *.pt
 *.pth
 *.onnx
-.*data
+*.data
 
 # Ignore all SVG/png image files
 *.svg
