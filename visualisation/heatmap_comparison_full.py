@@ -149,7 +149,7 @@ ARROW_SCALE_2D = 50
 HOVER_THRESHOLD = 0.0005
 HOVER_MAX_GAP = 1000           
 HOVER_FORCE_START_STEPS = 1
-HOVER_PAD_STEPS_START = 100
+HOVER_PAD_STEPS_START = 200
 HOVER_PAD_STEPS_END = 350
 
 # --- METRIC SMOOTHING CONFIGS ---
@@ -177,15 +177,15 @@ COLOR_HIGH_R = 'orange'
 # "shift": [x, y, z] spatial translation
 # "cut": Number of initial steps (rows) to completely discard
 DATASET_CONFIG = {
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_NMPCRealFlight_4g.pt": 
+    "compGazebo_3_nmpc_4g.pt": 
     {
         "shift": [0.0, 0.0, 0.0], 
-        "cut": 0
+        "cut": 800
     },
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_simpRealFlight_4g.pt": 
+    "compGazebo_3_simpState_4g.pt": 
     {
         "shift": [0.0, 0.0, 0.0], 
-        "cut": 0
+        "cut": 800
     }
 }
 

@@ -12,6 +12,7 @@ from torch.utils.tensorboard import SummaryWriter
 import os
 import json
 import loss_fns as lf
+import numpy as np
 
 # ===============================
 #  CONSTANTS
@@ -241,7 +242,7 @@ def train_model(cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Training on device: {device}")
     
-    log_dir = f"tensor_logs/full_state_N60/nmpc_training_{datetime.datetime.now().strftime('%Y.%m.%d_%H:%M:%S')}"
+    log_dir = f"tensor_logs/full_state_N20/nmpc_training_{datetime.datetime.now().strftime('%Y.%m.%d_%H:%M:%S')}"
     os.makedirs(log_dir, exist_ok=True)
 
 
@@ -350,6 +351,44 @@ def train_model(cfg):
     val_loader = DataLoader(val_dataset, batch_size=cfg["batch_size"], shuffle=False)
     
     print(f"Data Prep Complete. Train Samples: {len(train_dataset)}")
+
+
+    # ==========================================
+    #  GENERATE KHADAS NPU CALIBRATION DATA
+    # ==========================================
+    print("\n--- Generating NPU Calibration Data (Synthetic Min-1 / Max+1) ---")
+    
+    calib_dir = os.path.join(log_dir, "calibration")
+    os.makedirs(calib_dir, exist_ok=True)
+    txt_path = os.path.join(calib_dir, "dataset.txt")
+    
+    inputs = train_dataset.inputs
+    
+    # 1. Find the global minimums and maximums for each feature across the dataset
+    # torch.min/max with dim=0 returns a tuple of (values, indices), so we take [0]
+    min_vals = torch.min(inputs, dim=0)[0]
+    max_vals = torch.max(inputs, dim=0)[0]
+    
+    # 2. Subtract/Add 1 and reshape to (1, input_dim) to match expected batch size
+    min_tensor = (min_vals - 1.0).unsqueeze(0).cpu().numpy().astype(np.float32)
+    max_tensor = (max_vals + 1.0).unsqueeze(0).cpu().numpy().astype(np.float32)
+    
+    synthetic_samples = [min_tensor, max_tensor]
+    
+    # 3. Save the synthetic files
+    with open(txt_path, "w") as f:
+        for save_idx, sample_tensor in enumerate(synthetic_samples):
+            npy_name = f"input_{save_idx}.npy"
+            npy_path = os.path.join(calib_dir, npy_name)
+            np.save(npy_path, sample_tensor)
+            
+            # Use absolute paths to prevent Pegasus silent failures
+            absolute_npy_path = os.path.abspath(npy_path)
+            f.write(f"{absolute_npy_path}\n")
+            
+    print(f"Saved 2 synthetic calibration samples (Min-1, Max+1) to: {calib_dir}")
+    print(f"Dataset text file saved with ABSOLUTE paths at: {os.path.abspath(txt_path)}")
+
 
     # 6. SETUP MODEL & LOSS
     model = UAVNet(
@@ -524,7 +563,13 @@ def train_model(cfg):
 
 if __name__ == "__main__":
     CONFIG = {
-        "train_files": ["dataset_DAgger_1_2g.pt", "dataset_DAgger_1_3g.pt", "dataset_DAgger_1_4g.pt",],
+        "train_files": ["dataset_DAgger_1_2g.pt", "dataset_DAgger_1_3g.pt", "dataset_DAgger_1_4g.pt",
+                        "dataset_DAgger_2_2g.pt", "dataset_DAgger_2_3g.pt", "dataset_DAgger_2_4g.pt",
+                        "dataset_DAgger_3_2g.pt", "dataset_DAgger_3_3g.pt", "dataset_DAgger_3_4g.pt",
+                        "dataset_DAgger_4_2g.pt", "dataset_DAgger_4_3g.pt", "dataset_DAgger_4_4g.pt",
+                        "dataset_DAgger_5_2g.pt", "dataset_DAgger_5_3g.pt", "dataset_DAgger_5_4g.pt",
+                        "dataset_DAgger_6_2g.pt", "dataset_DAgger_6_3g.pt", "dataset_DAgger_6_4g.pt",
+                        "dataset_DAgger_7_2g.pt", "dataset_DAgger_7_3g.pt", "dataset_DAgger_7_4g.pt"],
         "val_files": ["valset_DAgger_2g.pt", "valset_DAgger_3g.pt", "valset_DAgger_4g.pt"],
 
         "epochs": 35,

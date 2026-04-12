@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "waypoints_real_1.txt",
+    "input_file": "waypoints_real_2_vert.txt",
     "line_color": "red"  # You can use standard color names or hex codes (e.g., "#FF5733")
 }
 

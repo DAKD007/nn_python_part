@@ -135,22 +135,21 @@ COLOR_HIGH_T = 'red'
 COLOR_HIGH_R = 'orange'
 
 DATASET_CONFIG = {
-    "compGazebo_1_nmpc_4g.pt": 
+    #"compGazebo_1_nmpc_4g.pt": 
+    #{
+    #    "shift": [-10.0, -15.2, 0.0], 
+    #    "cut": 1600,
+    #    "rotate_z_deg": -45.0
+    #},
+    "~/python_wsc/nn_project/helpers/compRealFlight_1_NMPCRealFlight_rtk_2g.pt": 
     {
-    
-        "shift": [-10.0, -15.0, 0.0], 
-        "cut": 1600,
-        "rotate_z_deg": -45.0
-    },
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_NMPCRealFlight_2g.pt": 
-    {
-        "shift": [0.0, 0.0, -12.0], 
+        "shift": [0.0, 0.0, 0.0],
         "cut": 0.0,
         "rotate_z_deg": 0.0
     },
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_simpRealFlight_2g.pt": 
+    "~/python_wsc/nn_project/helpers/compRealFlight_1_simpRealFlight_rtk_2g.pt": 
     {
-        "shift": [0.0, 0.0, -12.0], 
+        "shift": [0.0, 0.0, 0.0],
         "cut": 0,
         "rotate_z_deg": 0.0
     }

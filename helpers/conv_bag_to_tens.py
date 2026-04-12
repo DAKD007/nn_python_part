@@ -144,7 +144,7 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
 
 # Example Usage:
 convert_rosbag_to_dataset(
-    "~/bag_files/real_flights/87_2026_04_02_08_26_54_nmpc_2g/_2026-04-02-08-27-30.bag", 
+    "~/bag_files/real_flights_rtk/104_2026_04_02_11_56_05_inn_4g/_2026-04-02-11-57-05.bag", 
     "/uav59/control_manager/controller_module/Telemetry", #uav1 for simulation uav59 for real flights
-    "compRealFlight_1_NMPCRealFlight_2g.pt"
+    "compRealFlight_1_simpRealFlight_rtk_4g.pt"
 )

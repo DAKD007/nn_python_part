@@ -8,30 +8,30 @@ import matplotlib.pyplot as plt
 
 CONFIG = {
     # ===== TRAJECTORY SEGMENTS =====
-    "num_segments": 5, #200 for new DAgger datasets, 100 for validation
+    "num_segments": 30, #200 for new DAgger datasets, 100 for validation
 
     # ===== SPATIAL BOUNDS =====
-    "x_min": -45,
-    "x_max": 45,
-    "y_min": -45,
-    "y_max": 45,
-    "z_min": 3,
-    "z_max": 20,
+    "x_min": -20, #-45
+    "x_max": 20, #45
+    "y_min": -20, #-45
+    "y_max": 20, #45
+    "z_min": 12, #3
+    "z_max": 20, #30
 
     # ===== ALTITUDE (Z) CONFIGURATION =====
     "z_segment_length": {
-        "min": 5,
-        "max": 15,
+        "min": 2,
+        "max": 10,
     },
     "z_change": {
-        "up": (0.3, 5),
-        "down": (0.3, 5),
+        "up": (2, 5),
+        "down": (2, 5),
         "flat": (-0.0, 0.0),
     },
     "z_trend_probabilities": {
-        "up": 0.0, #0.15
-        "down": 0.0, #0.15
-        "flat": 1.0, #0.7
+        "up": 0.15, #0.15
+        "down": 0.15, #0.15
+        "flat": 0.7, #0.7
     },
 
     # ===== ALTITUDE INTERPOLATION =====
@@ -50,10 +50,10 @@ CONFIG = {
 
     # ===== MANEUVER PROBABILITIES =====
     "maneuver_probabilities": {
-        "straight": 1.0, #2.0
-        "turn": 1.0,    #1.0
-        "eight": 1.0,  #0.01
-        "spiral": 1.0, #0.01
+        "straight": 2.0, #2.0/1.0
+        "turn": 1.0,    #1.0/1.0
+        "eight": 0.01,  #0.01/1.0
+        "spiral": 0.01, #0.01/1.0
     },
 
     # ===== STRAIGHT =====
