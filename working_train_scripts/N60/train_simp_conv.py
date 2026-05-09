@@ -21,10 +21,6 @@ VECTOR3_SIZE = 3
 VECTOR4_SIZE = 4
 FIXED_TRAJ_LEN = 61 # prediction horizon + 1 [21/61]
 
-L_TRAJ = 61 
-L_PRED = 61 
-L_CTRL = 60 
-STATE_DIM_6D = 15 # 3(pos) + 6(rot) + 3(vel) + 3(omega)
 
 # Slicing indices for the raw 13D drone state vector
 class IDX:
@@ -142,7 +138,7 @@ class UAVNet(nn.Module):
         super(UAVNet, self).__init__()
         
         # ---------------------------------------------------------
-        # 1. INDEPENDENT CONVOLUTIONAL EXTRACTORS (The Fix)
+        # 1. INDEPENDENT CONVOLUTIONAL EXTRACTORS
         # ---------------------------------------------------------
         # Extractor exclusively for Body Rates
         self.rates_extractor = nn.Sequential(
@@ -184,7 +180,6 @@ class UAVNet(nn.Module):
         # ---------------------------------------------------------
         # 3. COMPLETELY UNCOUPLED HEADS
         # ---------------------------------------------------------
-        # We completely remove the shared backbone. Each head gets its own full MLP.
         
         if rates_head_layers is None:
             rates_head_layers = [256, 128]
@@ -337,15 +332,13 @@ def train_model(cfg):
         dropout_p=cfg.get("dropout_rate", 0.01)
     ).to(device)
     
-    # Main loss operates on normalized data
     criterion = lf.CombinedLoss_SoftMAE(rate_weight=cfg["rates_w"], thrust_weight=cfg["thrust_w"], scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     
-    # Custom physical losses
+    # Custom losses
     criterion_unw = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_rates_only = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=0.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_thrust_only = lf.CombinedLoss_SoftMAE(rate_weight=0.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     
-    # Optimizer changed to AdamW
     optimizer = optim.AdamW(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["l2_reg"])
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3, threshold=2e-2)
     writer = SummaryWriter(log_dir)
@@ -437,14 +430,12 @@ def train_model(cfg):
         current_lr = optimizer.param_groups[0]['lr'] 
         val_loss_history.append(avg_val_loss)
 
-        # Logging names remain unchanged
         writer.add_scalar("Loss/Train", avg_train_loss, epoch)
         writer.add_scalar("Loss/Validation", avg_val_loss, epoch)
         writer.add_scalar("Cstm_Loss/Unweighted", avg_val_unweighted, epoch)
         writer.add_scalar("Cstm_Loss/Rates_Only", avg_val_rates_custom, epoch)
         writer.add_scalar("Cstm_Loss/Thrust_Only", avg_val_thrust_custom, epoch)
 
-        # Checkpointing & PyTorch JIT Tracing
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
             torch.save(model.state_dict(), os.path.join(log_dir, "nmpc_traj_model.pth"))

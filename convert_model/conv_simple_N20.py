@@ -16,7 +16,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
-# Import your exact model class from your training script
+# Import exact model class from training script
 from working_train_scripts.N20.train_MLP_simple import UAVNet
 
 # ==========================================
@@ -56,13 +56,13 @@ exportable.eval()
 # ==========================================
 # 3. EXPORT TO ONNX (Opset 18 -> Simplify)
 # ==========================================
-# Use ones to prevent wild outlier generation during tracing
+# Use ones instead of random
 dummy_input = torch.ones(1, INPUT_DIM).cpu()
 
 temp_onnx_name = "temp_uav_net.onnx"
 final_onnx_name = "uav_net_simp.onnx"
 
-print("Exporting raw model to Opset 18...")
+print("Exporting raw model...")
 torch.onnx.export(
     exportable, 
     dummy_input, 

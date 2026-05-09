@@ -18,7 +18,7 @@ val_dataset_file2 = "dataset_speed1.csv"
 
 
 # ===============================
-#  KONFIGURACE
+#  KONFIGURATION
 # ===============================
 CONFIG = {
     "epochs": 30, 
@@ -78,7 +78,7 @@ class UAVNet(nn.Module):
 # ===============================
 class UAVDataset(Dataset):
     def __init__(self, data):
-        # předpočítej diff_vec (GPU-akcelerovaně)
+        # Precalc diff vector
         self.vel = data.velocity_commands
         self.acc = data.acc_output
         self.diff_vec = data.reference - data.uav_state  # ekvivalent vector_dif()
@@ -92,20 +92,20 @@ class UAVDataset(Dataset):
 
 
 # ===============================
-#  TRAIN FUNKCE
+#  TRAIN FUNCTION
 # ===============================
 def train_model(cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"📡 Trénuji na zařízení: {device}")
+    print(f"Trénuji na zařízení: {device}")
 
-    # Načtení dat
+    # Load datasets
     train_data_1 = utils.load_data(folder_path + train_dataset_file1, device)
     train_data_2 = utils.load_data(folder_path + train_dataset_file2, device)
     train_data_3 = utils.load_data(folder_path + train_dataset_file3, device)
     val_data_1 = utils.load_data(folder_path + val_dataset_file1, device)
     val_data_2 = utils.load_data(folder_path + val_dataset_file2, device)
 
-    # Spojení datasetů
+    # Merge datasets
     train_data = utils.UAVData(
         timestamp=torch.cat([train_data_1.timestamp, train_data_2.timestamp, train_data_3.timestamp]),
         velocity_commands=torch.cat([train_data_1.velocity_commands, train_data_2.velocity_commands, train_data_3.velocity_commands]),
@@ -137,40 +137,7 @@ def train_model(cfg):
     criterion = nn.MSELoss()
     optimizer = optim.AdamW(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["l2_reg"])
 
-    '''# historie pro graf
-    train_loss_history, val_loss_history = [], []
-    train_acc_history, val_acc_history = [], []
-
-    for epoch in range(cfg["epochs"]):
-        print(f"Training - epoch {epoch + 1} out of {cfg['epochs']}, current time: {datetime.datetime.now()}")
-        model.train()
-        total_loss = 0.0
-
-        for vel, diff_vec, acc_true in train_loader:
-            optimizer.zero_grad()
-            acc_pred = model(vel, diff_vec)
-            loss = criterion(acc_pred, acc_true)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-
-        avg_train_loss = total_loss / len(train_loader)
-        train_loss_history.append(avg_train_loss)
-
-        # ===== VALIDACE =====
-        model.eval()
-        total_val_loss = 0.0
-        with torch.no_grad():
-            for vel, diff_vec, acc_true in val_loader:
-                acc_pred = model(vel, diff_vec)
-                loss = criterion(acc_pred, acc_true)
-                total_val_loss += loss.item()
-
-        avg_val_loss = total_val_loss / len(val_loader)
-        val_loss_history.append(avg_val_loss)
-
-        if epoch % 10 == 0 or epoch == cfg["epochs"] - 1:
-            print(f"[{epoch:03d}/{cfg['epochs']}] Train Loss: {avg_train_loss:.6f} | Val Loss: {avg_val_loss:.6f}")'''
+    # Set up history fro graphs
     train_loss_history, val_loss_history = [], []
     train_acc_history, val_acc_history = [], []
 
@@ -187,14 +154,14 @@ def train_model(cfg):
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
-            total_mse += torch.mean((acc_pred - acc_true) ** 2).item()  # MSE jako "accuracy"
+            total_mse += torch.mean((acc_pred - acc_true) ** 2).item()  # MSE saved for loss function experiments
 
         avg_train_loss = total_loss / len(train_loader)
         avg_train_mse = total_mse / len(train_loader)
         train_loss_history.append(avg_train_loss)
         train_acc_history.append(avg_train_mse)
 
-        # ===== VALIDACE =====
+        # ===== VALIDATION =====
         model.eval()
         total_val_loss = 0.0
         total_val_mse = 0.0
@@ -215,9 +182,9 @@ def train_model(cfg):
                 f"Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f} | "
                 f"Train MSE: {avg_train_mse:.6f}, Val MSE: {avg_val_mse:.6f}")
 
-    # uložit model
+    # Save model
     torch.save(model.state_dict(), "uavnet_fast.pth")
-    print("✅ Model uložen do 'uavnet_fast.pth'")
+    print("Model saved as 'uavnet_fast.pth'")
 
     # Graf
     plt.figure(figsize=(12, 5))
@@ -232,24 +199,13 @@ def train_model(cfg):
     plt.legend()
     plt.grid(True)
 
-    # Accuracy (MSE)
-    #plt.subplot(1, 2, 2)
-    #plt.plot(train_acc_history, label="Train MSE")
-    #plt.plot(val_acc_history, label="Val MSE")
-    #plt.title("Predikční chyba (MSE) vs Epoch")
-    #plt.xlabel("Epoch")
-    #plt.ylabel("MSE")
-    #plt.legend()
-    #plt.grid(True)
-
-    #plt.tight_layout()
     plt.show()
 
     return model
 
 
 # ===============================
-#  MAIN
+#  RUN
 # ===============================
 if __name__ == "__main__":
     model = train_model(CONFIG)

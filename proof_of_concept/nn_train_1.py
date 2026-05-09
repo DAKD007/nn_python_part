@@ -14,7 +14,7 @@ val_path = folder_path + val_dataset_file
 
 
 # ===============================
-#  KONFIGURACE
+#  KONFIGURATION
 # ===============================
 CONFIG = {
     "epochs": 50, #200
@@ -70,14 +70,14 @@ class UAVDataset(Dataset):
 
 
 # ===============================
-#  TRAIN FUNKCE
+#  TRAIN FUNCTION
 # ===============================
 def train_model(cfg):
-    device = "cpu"  # CPU, pro kratší testování
+    device = "cpu"  # CPU for shorter testing
     #device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"📡 Trénuji na zařízení: {device}")
+    print(f"Trénuji na zařízení: {device}")
 
-    # Načtení trénovacích a validačních dat
+    # Load training and validation data
     train_data = utils.load_data(train_path, device)
     val_data = utils.load_data(val_path, device)
 
@@ -87,8 +87,8 @@ def train_model(cfg):
     train_loader = DataLoader(train_dataset, batch_size=cfg["batch_size"], shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=cfg["batch_size"], shuffle=False)
 
-    print("Max acc cmnd: " + str(torch.max(train_dataset.data.acc_output)))
-    print("Min acc cmnd: " + str(torch.min(train_dataset.data.acc_output)))
+    #print("Max acc cmnd: " + str(torch.max(train_dataset.data.acc_output)))
+    #print("Min acc cmnd: " + str(torch.min(train_dataset.data.acc_output)))
 
 
     model = UAVNet(
@@ -100,14 +100,14 @@ def train_model(cfg):
     criterion = nn.MSELoss()
     optimizer = optim.Adam(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["l2_reg"])
 
-    # historie pro graf
+    # History for plotting
     train_loss_history, train_acc_history = [], []
     val_loss_history, val_acc_history = [], []
 
     for epoch in range(cfg["epochs"]):
         print(f"Training - epoch {epoch + 1} out of {cfg['epochs']}, current time: {datetime.datetime.now()}")
 
-        # ========== TRÉNINK ==========
+        # ========== TRAINING ==========
         model.train()
         total_loss, total_acc = 0.0, 0.0
         for vel, diff_vec, acc_true in train_loader:
@@ -125,7 +125,7 @@ def train_model(cfg):
         train_loss_history.append(avg_train_loss)
         train_acc_history.append(avg_train_acc)
 
-        # ========== VALIDACE ==========
+        # ========== VALIDATION ==========
         model.eval()
         total_val_loss, total_val_acc = 0.0, 0.0
         with torch.no_grad():
@@ -145,11 +145,11 @@ def train_model(cfg):
                   f"Train Loss: {avg_train_loss:.6f}, Val Loss: {avg_val_loss:.6f} | "
                   f"Train MSE: {avg_train_acc:.6f}, Val MSE: {avg_val_acc:.6f}")
 
-    #  uložit model
+    #  Save model
     torch.save(model.state_dict(), "uavnet.pth")
-    print("✅ Model uložen do 'uavnet.pth'")
+    print("Model saved as 'uavnet.pth'")
 
-    #  Graf
+    #  Graph
     plt.figure(figsize=(12, 5))
 
     # Loss
@@ -179,7 +179,7 @@ def train_model(cfg):
 
 
 # ===============================
-#  SPUŠTĚNÍ
+#  RUN
 # ===============================
 if __name__ == "__main__":
     model = train_model(CONFIG)

@@ -38,10 +38,10 @@ def load_data(file_path:str, device: torch.device = DEFAULT_DEVICE) -> UAVData:
     Output:
     A UAVData class instance.
     """
-    # načtení CSV
-    df = pd.read_csv(file_path, skiprows=1)  # první řádek je hlavička
+    # load CSV
+    df = pd.read_csv(file_path, skiprows=1)  # Skip the first line (header line)
     
-    # převod do tensorů
+    # Convert to tensors
     timestamps = torch.tensor(df.iloc[:, 0].values, dtype=torch.float32)
     velocity_commands = torch.tensor(df.iloc[:, 1].values, dtype=torch.float32)
     references = torch.tensor(df.iloc[:, 2:8].values, dtype=torch.float32)
@@ -60,7 +60,7 @@ def load_data(file_path:str, device: torch.device = DEFAULT_DEVICE) -> UAVData:
 
 
 def vector_dif(first:torch.Tensor, second:torch.Tensor, device: torch.device = DEFAULT_DEVICE) -> torch.Tensor:
-    '''Takes two torch tensors (e.g. vectors) and return their difference - first-second. 
+    '''Takes two torch tensors (e.g. vectors) and return their difference -- first-second. 
        If device is specified use it (Else use default - GPU if available).'''
     first = first.to(device)
     second = second.to(device)

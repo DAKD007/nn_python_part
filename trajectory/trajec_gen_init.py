@@ -11,12 +11,12 @@ CONFIG = {
     "num_segments": 30, #200 for new DAgger datasets, 100 for validation
 
     # ===== SPATIAL BOUNDS =====
-    "x_min": -20, #-45
-    "x_max": 20, #45
-    "y_min": -20, #-45
-    "y_max": 20, #45
-    "z_min": 12, #3
-    "z_max": 20, #30
+    "x_min": -45, #-45
+    "x_max": 45, #45
+    "y_min": -45, #-45
+    "y_max": 45, #45
+    "z_min": 3, #3
+    "z_max": 30, #30
 
     # ===== ALTITUDE (Z) CONFIGURATION =====
     "z_segment_length": {
@@ -44,7 +44,7 @@ CONFIG = {
     # ===== REPULSION  SETTINGS =====
     "repulsion": {
     "strength": 5.0,
-    "margin": 15.0,    # how close to wall before push activates
+    "margin": 15.0,    # How close to wall before push activates
     "exponent": 1.5,   # 1=soft, 2=pushy, 3+=very steep push
     },
 
@@ -124,7 +124,7 @@ def apply_border_repulsion(x, y, cfg):
     Tunable repulsive field near borders.
     strength : how strong the push is
     margin   : distance from border where repulsion activates
-    exponent : curve shape (1=linear, 2=quadratic, 3=cubic…)
+    exponent : curve shape (1=linear, 2=quadratic, 3=cubic...)
     """
     strength = cfg["repulsion"]["strength"]
     margin   = cfg["repulsion"]["margin"]
@@ -137,7 +137,7 @@ def apply_border_repulsion(x, y, cfg):
 
         # Repel from left boundary
         if dist_left < margin:
-            ratio = (margin - dist_left) / margin     # 0 → 1
+            ratio = (margin - dist_left) / margin
             force += (ratio ** expo)
 
         # Repel from right boundary
@@ -342,7 +342,7 @@ def plot_trajectory_2d(waypoints):
 
 waypoints, sequence = generate_agile_trajectory(CONFIG)
 
-# remove duplicates
+# Remove duplicates
 cleaned = []
 for i in range(len(waypoints)):
     if i == 0:

@@ -92,7 +92,7 @@ def process_waypoints(config):
         # Translate back to the new pivot position
         final_x = rot_x + pivot_x
         final_y = rot_y + pivot_y
-        final_z = z # Z is unaffected by a Z-axis rotation
+        final_z = z # Z is unaffected
         
         final_points.append((final_x, final_y, final_z))
 

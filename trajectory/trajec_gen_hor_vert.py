@@ -25,7 +25,7 @@ CONFIG = {
     "turn_angle": {"min": math.pi/4, "max": 2*math.pi}, # 45 to 360 degrees
     
     # Resolutions
-    "res_straight": 3,  # Start and end points only
+    "res_straight": 3,
     "res_turn": 6,     # Higher resolution for curves
     
     # State transition probabilities

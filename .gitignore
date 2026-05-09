@@ -7,6 +7,7 @@ __pycache__/
 DAgger_models_notWorking/
 simple_output_OLD/
 tensor_logs/
+nn_project_env
 
 # Ignore all PyTorch/onnx model files or datasets
 *.pt

@@ -40,6 +40,7 @@ class CombinedLoss_SoftRelative(nn.Module):
         loss_rates = (1-self.relative_weight) * loss_rates_mse + self.relative_weight * loss_rates_relative
 
         return self.thrust_weight * loss_thrust + self.rate_weight * loss_rates
+
     
 class CombinedLoss_SoftMAE(nn.Module):
     #relative_weight - strength or soft-rel term
@@ -53,16 +54,12 @@ class CombinedLoss_SoftMAE(nn.Module):
         self.mae = nn.L1Loss()
 
     def soft_relative_mae(self, pred, target, eps=1e-12):
-        # Soft relative error:
-        # - behaves like scaled L1 near zero
-        # - behaves like relative error for large values
         element_wise_abs_error = torch.abs(pred - target)
         denom = torch.sqrt(torch.abs(target) + self.scale)
         return (element_wise_abs_error / (denom + eps)).mean()
 
     def forward(self, pred_rates, target_rates, pred_thrust, target_thrust):
-        # 1. Thrust Loss (pure MSE)
-        # Thrust range ~0.5–14 (for single motor value), no small-value issues - at least I believe so
+        # 1. Thrust Loss (pure MAE)
         loss_thrust = self.mae(pred_thrust, target_thrust)
 
         # 2. Rates Loss

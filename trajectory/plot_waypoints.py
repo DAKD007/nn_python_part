@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Simple helper to read waypoints created by `trajectory_gen(_upd).py` and
+Simple helper to read waypoints created by `trajectory_gen_xxx.py` and
 produce two plots (XY top-down and XZ side-view). Saves output to an SVG.
 """
 import re
@@ -14,8 +14,8 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "waypoints_real_2_vert.txt",
-    "line_color": "red"  # You can use standard color names or hex codes (e.g., "#FF5733")
+    "input_file": "waypoints_real_2_vert_soft.txt",
+    "line_color": "red"  # You can use standard color names or hex codes
 }
 
 # -----------------------------

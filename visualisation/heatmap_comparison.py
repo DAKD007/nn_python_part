@@ -1,9 +1,15 @@
+'''
+Parts of this code were generated using LLMs, such as Gemini or ChatGPT!
+This is a non-critical script used for generaing comparison graphs and 3D heatmaps.
+'''
+
 import plotly.graph_objects as go
 import matplotlib.pyplot as plt
 import numpy as np
 import os
 import torch
 import math
+from scipy.spatial.transform import Rotation as R
 from scipy.spatial import cKDTree
 
 # ==============================================================================
@@ -105,6 +111,8 @@ def get_core_name(filepath):
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
+QUAT_FORMAT = 'xyzw'
+
 MAX_ERROR_THRESHOLD = 1.0
 
 ARROW_INTERVAL_3D = 40  
@@ -118,7 +126,7 @@ HOVER_FORCE_START_STEPS = 1
 HOVER_PAD_STEPS_START = 200
 HOVER_PAD_STEPS_END = 250
 
-COMP_MEDIAN_WINDOW = 55
+COMP_MEDIAN_WINDOW = 55 # Computation time median window
 SMOOTH_ERROR = True
 ERROR_MEDIAN_WINDOW = 11
 SMOOTH_THRUST = True
@@ -135,24 +143,24 @@ COLOR_HIGH_T = 'red'
 COLOR_HIGH_R = 'orange'
 
 DATASET_CONFIG = {
-    #"compGazebo_1_nmpc_4g.pt": 
-    #{
-    #    "shift": [-10.0, -15.2, 0.0], 
-    #    "cut": 1600,
-    #    "rotate_z_deg": -45.0
-    #},
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_NMPCRealFlight_rtk_2g.pt": 
+    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_soft_3g.pt":  
     {
         "shift": [0.0, 0.0, 0.0],
-        "cut": 0.0,
+        "cut": 0,
         "rotate_z_deg": 0.0
     },
-    "~/python_wsc/nn_project/helpers/compRealFlight_1_simpRealFlight_rtk_2g.pt": 
+    "~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_soft_3g.pt": 
     {
         "shift": [0.0, 0.0, 0.0],
         "cut": 0,
         "rotate_z_deg": 0.0
     }
+    #"compGazebo_2_nmpc_4g.pt": 
+    #{
+    #    "shift": [0.0, 0.0, 0.0], 
+    #    "cut": 1600,
+    #    "rotate_z_deg": 0.0
+    #}
 }
 
 file_list = list(DATASET_CONFIG.keys())
@@ -205,7 +213,6 @@ def rotate_2d(x_arr, y_arr, pivot_x, pivot_y, angle_deg):
     return x_shifted * c - y_shifted * s + pivot_x, x_shifted * s + y_shifted * c + pivot_y
 
 def match_trajectories_kdtree(source_pts, target_pts):
-    """Uses a KDTree to spatially project target_pts onto continuous line segments of source_pts."""
     tree = cKDTree(source_pts)
     _, indices = tree.query(target_pts)
     fractional_idx = np.zeros(len(target_pts))
@@ -236,6 +243,45 @@ def match_trajectories_kdtree(source_pts, target_pts):
         fractional_idx[i] = best_frac
     return fractional_idx
 
+def get_quat_for_scipy(q_tensor, fmt=QUAT_FORMAT):
+    q = q_tensor.cpu().numpy()
+    if fmt.lower() == 'wxyz':
+        return np.array([q[1], q[2], q[3], q[0]])
+    return q
+
+def get_euler_from_quat(q_tensor):
+    q_np = get_quat_for_scipy(q_tensor)
+    try:
+        r = R.from_quat(q_np)
+        # ZYX gives Yaw, Pitch, Roll. We return Roll, Pitch, Yaw
+        yaw, pitch, roll = r.as_euler('ZYX', degrees=False)
+        return roll, pitch, yaw
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+def compute_attitude_components(q_cur_tensor, q_ref_tensor):
+    q_cur_np = get_quat_for_scipy(q_cur_tensor)
+    q_ref_np = get_quat_for_scipy(q_ref_tensor)
+    try:
+        r_cur, r_ref = R.from_quat(q_cur_np), R.from_quat(q_ref_np)
+        
+        # Tilt Error (angle between Z axes)
+        z_cur, z_ref = r_cur.apply([0, 0, 1]), r_ref.apply([0, 0, 1])
+        tilt_dot = np.clip(np.dot(z_cur, z_ref), -1.0, 1.0)
+        tilt_error = math.acos(tilt_dot)
+        
+        # Heading Error (Yaw difference)
+        yaw_cur, yaw_ref = r_cur.as_euler('zyx')[0], r_ref.as_euler('zyx')[0]
+        heading_error = abs((yaw_cur - yaw_ref + math.pi) % (2 * math.pi) - math.pi)
+        
+        # Total Error
+        dot = torch.clamp(torch.abs(torch.sum(q_cur_tensor * q_ref_tensor)), max=1.0).item()
+        total_error = 2.0 * math.acos(dot)
+        
+        return total_error, heading_error, tilt_error
+    except Exception:
+        return 0.0, 0.0, 0.0
+
 # ==============================================================================
 # EXTRACT MASTER
 # ==============================================================================
@@ -250,6 +296,10 @@ master_core = get_core_name(master_name)
 m_x_cur, m_y_cur, m_z_cur, m_x_ref, m_y_ref, m_z_ref = [], [], [], [], [], []
 m_lt, m_ht, m_hr, m_comp_time, m_b_rates, m_thrust = [], [], [], [], [], []
 
+# Additional Tracking Lists
+m_vel_err, m_ome_err, m_att_err, m_head_err, m_tilt_err = [], [], [], [], []
+m_ref_euler, m_cur_euler = [], []
+
 for step in master_trajectory:
     c_pos, r_pos = step.cur_state.pos, step.ref_state.pos
     m_x_cur.append(c_pos[0].item()); m_y_cur.append(c_pos[1].item()); m_z_cur.append(c_pos[2].item())
@@ -259,9 +309,24 @@ for step in master_trajectory:
     m_b_rates.append(step.b_rates_out)
     m_thrust.append(step.thrust_out)
 
+    # Compute Errors
+    m_vel_err.append(torch.norm(step.cur_state.vel - step.ref_state.vel).item())
+    m_ome_err.append(torch.norm(step.cur_state.ome - step.ref_state.ome).item())
+    tot_err, head_err, tilt_err = compute_attitude_components(step.cur_state.att, step.ref_state.att)
+    m_att_err.append(tot_err); m_head_err.append(head_err); m_tilt_err.append(tilt_err)
+
+    # Extract raw Euler angles for debugging flips
+    m_ref_euler.append(get_euler_from_quat(step.ref_state.att))
+    m_cur_euler.append(get_euler_from_quat(step.cur_state.att))
+
 m_x_arr, m_y_arr, m_z_arr = np.array(m_x_cur), np.array(m_y_cur), np.array(m_z_cur)
 m_x_ref_arr, m_y_ref_arr, m_z_ref_arr = np.array(m_x_ref), np.array(m_y_ref), np.array(m_z_ref)
 m_comp_time, m_b_rates, m_thrust = np.array(m_comp_time), np.array(m_b_rates), np.array(m_thrust)
+m_vel_err, m_ome_err = np.array(m_vel_err), np.array(m_ome_err)
+m_att_err, m_head_err, m_tilt_err = np.array(m_att_err), np.array(m_head_err), np.array(m_tilt_err)
+
+m_ref_euler = np.array(m_ref_euler)
+m_cur_euler = np.array(m_cur_euler)
 
 m_moving = calculate_moving_mask(m_x_ref_arr, m_y_ref_arr, m_z_ref_arr, HOVER_THRESHOLD)
 m_moving_padded = get_padded_mask(m_moving)
@@ -295,6 +360,8 @@ for name in filenames[1:]:
     traj = datasets[name]
     a_x, a_y, a_z, a_r_x, a_r_y, a_r_z = [], [], [], [], [], [] 
     a_lt, a_ht, a_hr, a_comp_time, a_b_rates, a_thrust = [], [], [], [], [], []
+    a_vel_err, a_ome_err, a_att_err, a_head_err, a_tilt_err = [], [], [], [], []
+    a_cur_euler = []
     
     for step in traj:
         c_pos, r_pos = step.cur_state.pos, step.ref_state.pos
@@ -304,10 +371,21 @@ for name in filenames[1:]:
         a_comp_time.append(step.comput_time)
         a_b_rates.append(step.b_rates_out)
         a_thrust.append(step.thrust_out)
+
+        # Compute Errors
+        a_vel_err.append(torch.norm(step.cur_state.vel - step.ref_state.vel).item())
+        a_ome_err.append(torch.norm(step.cur_state.ome - step.ref_state.ome).item())
+        tot_err, head_err, tilt_err = compute_attitude_components(step.cur_state.att, step.ref_state.att)
+        a_att_err.append(tot_err); a_head_err.append(head_err); a_tilt_err.append(tilt_err)
+
+        a_cur_euler.append(get_euler_from_quat(step.cur_state.att))
         
     a_x_arr, a_y_arr, a_z_arr = np.array(a_x), np.array(a_y), np.array(a_z)
     a_r_x_arr, a_r_y_arr, a_r_z_arr = np.array(a_r_x), np.array(a_r_y), np.array(a_r_z)
     a_comp_time, a_b_rates, a_thrust = np.array(a_comp_time), np.array(a_b_rates), np.array(a_thrust)
+    a_vel_err, a_ome_err = np.array(a_vel_err), np.array(a_ome_err)
+    a_att_err, a_head_err, a_tilt_err = np.array(a_att_err), np.array(a_head_err), np.array(a_tilt_err)
+    a_cur_euler = np.array(a_cur_euler)
     
     a_moving = calculate_moving_mask(a_r_x_arr, a_r_y_arr, a_r_z_arr, HOVER_THRESHOLD)
     a_moving_padded = get_padded_mask(a_moving)
@@ -345,6 +423,9 @@ for name in filenames[1:]:
     approx_data[name] = {
         'x': a_x_arr, 'y': a_y_arr, 'z': a_z_arr, 
         'error_to_master': a_error_to_master, 'error_to_ref': a_error_to_ref,
+        'vel_err': a_vel_err, 'ome_err': a_ome_err, 
+        'att_err': a_att_err, 'head_err': a_head_err, 'tilt_err': a_tilt_err,
+        'cur_euler': a_cur_euler,
         'u': a_u, 'v': a_v, 'w': a_w, 'moving': a_moving,
         'lt_idx': np.where(np.array(a_lt, dtype=bool))[0],
         'ht_idx': np.where(np.array(a_ht, dtype=bool))[0],
@@ -420,9 +501,9 @@ for i, (name, data) in enumerate(approx_data.items()):
         x=apply_hover_mask(data['x'], a_moving_padded), y=apply_hover_mask(data['y'], a_moving_padded), z=apply_hover_mask(data['z'], a_moving_padded),
         mode='lines',
         line=dict(
-            color=apply_hover_mask(data['error_to_master'], a_moving_padded),    
+            color=apply_hover_mask(data['error_to_ref'], a_moving_padded),    
             colorscale="Inferno", width=4, showscale=True, cmin=0, cmax=MAX_ERROR_THRESHOLD,      
-            colorbar=dict(title=f"Err: {approx_core} to {master_core}", x=colorbar_x_pos, thickness=15) 
+            colorbar=dict(title=f"Err: {approx_core} to Ref", x=colorbar_x_pos, thickness=15) 
         ), showlegend=False, name=f'{approx_core}'
     ))
     fig.add_trace(go.Scatter3d(x=[None], y=[None], z=[None], mode='lines', line=dict(color=cone_color, width=4), showlegend=True, name=f'{approx_core}'))
@@ -442,7 +523,7 @@ for flag_name, flag_color in [('Viol: Low Thrust', COLOR_LOW_T), ('Viol: High Th
 
 axis_styling = dict(showbackground=True, backgroundcolor="rgba(0, 0, 0, 0.3)", gridcolor="black", gridwidth=2, zerolinecolor="black", zerolinewidth=2, showspikes=True, spikethickness=1, spikecolor='gray')
 fig.update_layout(
-    title=f"Trajectory Tracking & Approximation Error (Clamped at {MAX_ERROR_THRESHOLD}m)",
+    title=f"Trajectory Tracking Error to Reference (Clamped at {MAX_ERROR_THRESHOLD}m)",
     scene=dict(xaxis_title='X (m)', yaxis_title='Y (m)', zaxis_title='Z (m)', xaxis=axis_styling, yaxis=axis_styling, zaxis=axis_styling, aspectmode='data'),
     width=1800, height=800,
     legend=dict(x=0.02, y=0.98, bgcolor="rgba(255, 255, 255, 0.8)", bordercolor="gray", borderwidth=1, itemsizing='constant')
@@ -521,58 +602,94 @@ m_x_axis = np.arange(m_start_move, m_end_move)
 
 aligned_approx_data = {}
 for name, data in approx_data.items():
-    
-    # -------------------------------------------------------------
-    # THE FIX: HYBRID SPATIAL-TEMPORAL MATCHING
-    # -------------------------------------------------------------
-    # 1. Spatially match ONLY the exact moving section of the Master trajectory
     m_pts_moving = m_ref_pts[m_first : m_last + 1]
     frac_a_moving = match_trajectories_kdtree(data['r_pts'], m_pts_moving)
     
-    # 2. Build temporal padding for the Hover Start (roll indexes backwards sequentially)
     if m_first > m_start_move:
         steps_back = np.arange(m_first - m_start_move, 0, -1)
         padding_start = frac_a_moving[0] - steps_back
     else:
         padding_start = np.array([])
         
-    # 3. Build temporal padding for the Hover End (roll indexes forwards sequentially)
     if m_end_move > m_last + 1:
         steps_forward = np.arange(1, m_end_move - m_last)
         padding_end = frac_a_moving[-1] + steps_forward
     else:
         padding_end = np.array([])
 
-    # Combine them to recreate the full padded axis flawlessly!
     fractional_a_idx = np.concatenate([padding_start, frac_a_moving, padding_end])
-    # -------------------------------------------------------------
     
-    # Secure mapping arrays filled with NaNs initially
     a_comp, a_thrust = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
     a_br_x, a_br_y, a_br_z = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
     a_err_m, a_err_r = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
+    a_err_vel, a_err_ome = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
+    a_err_att, a_err_head, a_err_tilt = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
     
+    a_eu_r, a_eu_p, a_eu_y = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
+
     valid_a = ~np.isnan(fractional_a_idx)
     a_idx_arr = np.arange(len(data['comp_time']))
     
     if np.any(valid_a):
-        # We enforce left=np.nan, right=np.nan so it cleanly stops plotting if the pad runs out of actual approximation data
         a_comp[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['comp_time'], left=np.nan, right=np.nan)
         a_thrust[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['thrust_diff'], left=np.nan, right=np.nan)
         a_br_x[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 0], left=np.nan, right=np.nan)
         a_br_y[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 1], left=np.nan, right=np.nan)
         a_br_z[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 2], left=np.nan, right=np.nan)
         
-        err_m_arr = np.array(data['error_to_master'])
-        err_r_arr = np.array(data['error_to_ref'])
-        a_err_m[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, err_m_arr, left=np.nan, right=np.nan)
-        a_err_r[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, err_r_arr, left=np.nan, right=np.nan)
+        a_err_m[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['error_to_master'], left=np.nan, right=np.nan)
+        a_err_r[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['error_to_ref'], left=np.nan, right=np.nan)
+        
+        a_err_vel[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['vel_err'], left=np.nan, right=np.nan)
+        a_err_ome[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['ome_err'], left=np.nan, right=np.nan)
+        a_err_att[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['att_err'], left=np.nan, right=np.nan)
+        a_err_head[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['head_err'], left=np.nan, right=np.nan)
+        a_err_tilt[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['tilt_err'], left=np.nan, right=np.nan)
+
+        a_eu_r[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 0], left=np.nan, right=np.nan)
+        a_eu_p[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 1], left=np.nan, right=np.nan)
+        a_eu_y[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 2], left=np.nan, right=np.nan)
     
     aligned_approx_data[name] = {
         'comp': a_comp, 'thrust': a_thrust,
         'b_rates': np.column_stack((a_br_x, a_br_y, a_br_z)),
-        'error_to_master': a_err_m, 'error_to_ref': a_err_r
+        'error_to_master': a_err_m, 'error_to_ref': a_err_r,
+        'vel_err': a_err_vel, 'ome_err': a_err_ome, 
+        'att_err': a_err_att, 'head_err': a_err_head, 'tilt_err': a_err_tilt,
+        'euler': np.column_stack((a_eu_r, a_eu_p, a_eu_y))
     }
+
+
+# GRAPH: Euler Angles Tracking
+fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+labels = ['Roll (rad)', 'Pitch (rad)', 'Yaw (rad)']
+
+for j in range(3):
+    m_ref_e_slice = np.unwrap(m_ref_euler[m_start_move:m_end_move, j])
+    m_cur_e_slice = np.unwrap(m_cur_euler[m_start_move:m_end_move, j])
+    
+    # Plot Reference
+    axs[j].plot(m_x_axis, m_ref_e_slice, label='Reference' if j==0 else "", color='black', linestyle='--', linewidth=1.5, alpha=0.8)
+    # Plot Master
+    axs[j].plot(m_x_axis, m_cur_e_slice, label=master_core if j==0 else "", color='blue', linewidth=1.5, alpha=0.8)
+    
+for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
+    c, core_name, valid = COLORS_2D[i % len(COLORS_2D)], get_core_name(name), ~np.isnan(aligned_data['euler'][:, 0]) 
+    if np.any(valid):
+        for j in range(3):
+            axs[j].plot(m_x_axis[valid], aligned_data['euler'][valid, j], label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
+
+for j in range(3): 
+    axs[j].set_ylabel(labels[j])
+    axs[j].grid(True, linestyle=':', alpha=0.7)
+    
+axs[2].set_xlabel("Master Step Index")
+fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98))
+plt.tight_layout()
+axs[0].set_title("Euler Angles Tracking (Actual vs Reference)")
+plt.savefig("tracking_euler_angles.svg", format='svg', bbox_inches='tight')
+plt.close()
+
 
 # GRAPH 1: Computation Time
 plt.figure(figsize=(10, 4))
@@ -589,9 +706,33 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
 plt.title(f'Computation Time (Median Filtered, Window={COMP_MEDIAN_WINDOW})'); plt.xlabel('Master Step Index'); plt.ylabel('Time (\u03BCs)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
 plt.savefig("computation_time.svg", format='svg', bbox_inches='tight')
 
-# GRAPH 2: Errors
+# Shared Error plotting function 
+def plot_error_metric(master_slice, aligned_key, ylabel, title, filename):
+    plt.figure(figsize=(10, 4))
+    if SMOOTH_ERROR: master_slice = moving_median(master_slice, ERROR_MEDIAN_WINDOW)
+    
+    auc_master = np.trapezoid(master_slice, x=m_x_axis)
+    plt.plot(m_x_axis, master_slice, label=f'{master_core} (AUC: {auc_master:.2f})', color='blue', linewidth=1.5, alpha=0.9)
+
+    for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
+        c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data[aligned_key])
+        if np.any(valid):
+            a_err = aligned_data[aligned_key][valid]
+            if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
+            auc_val = np.trapezoid(a_err, x=m_x_axis[valid])
+            plt.plot(m_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
+
+    plt.title(title)
+    plt.xlabel('Master Step Index')
+    plt.ylabel(ylabel)
+    plt.legend(loc='best')
+    plt.grid(True, linestyle=':', alpha=0.7)
+    plt.savefig(filename, format='svg', bbox_inches='tight')
+    plt.close()
+
 title_suffix_err = f'{" (Median Filtered, Window=" + str(ERROR_MEDIAN_WINDOW) + ")" if SMOOTH_ERROR else ""}'
 
+# Approximation Error to Master
 plt.figure(figsize=(10, 4))
 for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
     c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['error_to_master'])
@@ -600,25 +741,32 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
         if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
         auc_val = np.trapezoid(a_err, x=m_x_axis[valid])
         plt.plot(m_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
-
-plt.title(f'Approximation Error Relative to {master_core}{title_suffix_err}'); plt.xlabel('Master Step Index'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
+plt.title(f'Approximation Tracking Error Relative to {master_core}{title_suffix_err}'); plt.xlabel('Master Step Index'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
 plt.savefig("tracking_error_to_master.svg", format='svg', bbox_inches='tight')
 
-plt.figure(figsize=(10, 4))
+# Path Error
 m_error_slice = np.array(master_error)[m_start_move:m_end_move]
-if SMOOTH_ERROR: m_error_slice = moving_median(m_error_slice, ERROR_MEDIAN_WINDOW)
-plt.plot(m_x_axis, m_error_slice, label=f'{master_core} (AUC: {np.trapezoid(m_error_slice, x=m_x_axis):.2f})', color='blue', linewidth=1.5, alpha=0.9)
+plot_error_metric(m_error_slice, 'error_to_ref', 'Error (m)', f'Tracking Path Error Relative to True Reference{title_suffix_err}', 'tracking_error_to_ref.svg')
 
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['error_to_ref'])
-    if np.any(valid):
-        a_err = aligned_data['error_to_ref'][valid]
-        if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
-        auc_val = np.trapezoid(a_err, x=m_x_axis[valid])
-        plt.plot(m_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
+# Velocity Error 
+m_vel_slice = m_vel_err[m_start_move:m_end_move]
+plot_error_metric(m_vel_slice, 'vel_err', 'Velocity Error (m/s)', f'Velocity Error Relative to True Reference{title_suffix_err}', 'tracking_error_velocity.svg')
 
-plt.title(f'Tracking Error Relative to True Reference Trajectory{title_suffix_err}'); plt.xlabel('Master Step Index'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
-plt.savefig("tracking_error_to_ref.svg", format='svg', bbox_inches='tight')
+# Body Rates Error 
+m_ome_slice = m_ome_err[m_start_move:m_end_move]
+plot_error_metric(m_ome_slice, 'ome_err', 'Body Rates Error (rad/s)', f'Body Rates Error Relative to True Reference{title_suffix_err}', 'tracking_error_body_rates.svg')
+
+# Total Attitude (Quaternion) Error
+m_att_slice = m_att_err[m_start_move:m_end_move]
+plot_error_metric(m_att_slice, 'att_err', 'Attitude Error (rad)', f'Total Attitude Error Relative to True Reference{title_suffix_err}', 'tracking_error_attitude.svg')
+
+# Heading (Yaw) Error
+m_head_slice = m_head_err[m_start_move:m_end_move]
+plot_error_metric(m_head_slice, 'head_err', 'Heading Error (rad)', f'Heading (Yaw) Error Relative to True Reference{title_suffix_err}', 'tracking_error_heading.svg')
+
+# Tilt (Roll/Pitch) Error
+m_tilt_slice = m_tilt_err[m_start_move:m_end_move]
+plot_error_metric(m_tilt_slice, 'tilt_err', 'Tilt Error (rad)', f'Attitude Error without Heading (Tilt Error){title_suffix_err}', 'tracking_error_tilt.svg')
 
 def get_robust_ylim(data_list, pct=99.5, margin=0.25):
     all_data = np.concatenate([d[~np.isnan(d)] for d in data_list if len(d[~np.isnan(d)]) > 0])
@@ -643,7 +791,7 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
 
 title_thr = f'Thrust Output Smoothness{" (Median Filtered)" if SMOOTH_THRUST else ""}'
 plt.xlabel('Master Step Index'); plt.ylabel('d(Thrust) / dt'); plt.legend(loc='upper right', bbox_to_anchor=(0.99, 0.99)); plt.grid(True, linestyle=':', alpha=0.7)
-plt.title(title_thr + ' (Full Scale)'); plt.savefig("thrust_smoothness_full.svg", format='svg', bbox_inches='tight')
+plt.title(title_thr); plt.savefig("thrust_smoothness_full.svg", format='svg', bbox_inches='tight')
 
 ylims = get_robust_ylim(all_thrust_data)
 if ylims: plt.ylim(ylims)
@@ -672,7 +820,7 @@ for j in range(3): axs[j].set_ylabel(f"d({labels[j]}) / dt"); axs[j].grid(True, 
 axs[2].set_xlabel("Master Step Index"); fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98)); plt.tight_layout()
 
 title_br = f"Body Rates Output Smoothness{' (Median Filtered)' if SMOOTH_BRATES else ''}"
-axs[0].set_title(title_br + " (Full Scale)"); plt.savefig("body_rates_smoothness_full.svg", format='svg', bbox_inches='tight')
+axs[0].set_title(title_br); plt.savefig("body_rates_smoothness_full.svg", format='svg', bbox_inches='tight')
 axs[0].set_title(title_br + " (Zoomed / Outliers Ignored)")
 for j in range(3):
     ylims = get_robust_ylim(all_brates_data[j])

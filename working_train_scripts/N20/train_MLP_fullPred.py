@@ -20,9 +20,8 @@ import numpy as np
 DRONESTATE_SIZE = 13
 VECTOR3_SIZE = 3
 VECTOR4_SIZE = 4
-FIXED_TRAJ_LEN = 21
 
-# Horizon lengths
+# Horizon lengths for the NMPC
 L_TRAJ = 21
 L_PRED = 21
 L_CTRL = 20
@@ -30,19 +29,21 @@ STATE_DIM_6D = 15 # 3(pos) + 6(rot) + 3(vel) + 3(omega)
 
 # Copied from the definition of DroneState in cpp code
 class IDX:
-    POS = slice(0, 3)    # x, y, z
-    ATT = slice(3, 7)    # w, x, y, z (Quaternion)
-    VEL = slice(7, 10)   # vx, vy, vz
-    OME = slice(10, 13)  # ox, oy, oz
+    POS = slice(0, 3)    # Position
+    ATT = slice(3, 7)    # w, x, y, z (Quaternion Attitude/Rotation)
+    VEL = slice(7, 10)   # Velocity
+    OME = slice(10, 13)  # Body Rates
     SIZE = 13
 
 # ===============================
 #  MATH HELPERS
 # ===============================
+# Computes the inverse of a quaternion, used for finding rotation differences
 def quaternion_inverse(q):
     w, x, y, z = q.unbind(dim=-1)
     return torch.stack([w, -x, -y, -z], dim=-1)
 
+# Multiplies two quaternions to combine their rotations
 def quaternion_multiply(q1, q2):
     w1, x1, y1, z1 = q1.unbind(dim=-1)
     w2, x2, y2, z2 = q2.unbind(dim=-1)
@@ -68,6 +69,7 @@ def normalize_with_stats(tensor, mean, std):
     normalized = (tensor - mean) / (std + epsilon)
     
     # Create a True/False mask for features where BOTH mean and std are near zero
+    # This prevents division-by-zero explosions or amplifying pure noise
     zero_mask = (torch.abs(mean) <= 1e-6) & (torch.abs(std) <= 1e-6)
     
     # Replace the noisy values with 0.0
@@ -76,13 +78,14 @@ def normalize_with_stats(tensor, mean, std):
     return normalized
 
 def denormalize_with_stats(tensor, mean, std):
-    """Applies (X * Std) + Mean."""
+    """Applies (X * Std) + Mean. Reverts normalization back to physical values."""
     return tensor * std + mean
 
 def verify_dataset_shapes(states, trajs, out_states, thrusts, dataset_name="Train"):
+    # Sanity check to ensure the loaded data matches defined horizon constants
     print(f"\n--- Verifying {dataset_name} Data Shapes ---")
     
-    # Check the sequence length (assumes shape is [Batch, Sequence_Length, Features] or [Batch, Sequence_Length])
+    # Check the sequence length
     actual_traj_len = trajs.shape[1]
     actual_pred_len = out_states.shape[1]
     actual_ctrl_len = thrusts.shape[1]
@@ -92,9 +95,9 @@ def verify_dataset_shapes(states, trajs, out_states, thrusts, dataset_name="Trai
     print(f"Prediction Horizon Thrusts (Expected {L_CTRL}): {actual_ctrl_len}")
     
     if actual_traj_len == L_TRAJ and actual_pred_len == L_PRED and actual_ctrl_len == L_CTRL:
-        print(f"✅ {dataset_name} set horizons match the expected configuration!")
+        print(f"{dataset_name} set horizons match the expected configuration!")
     else:
-        print(f"❌ WARNING: {dataset_name} set horizons DO NOT match the expected configuration!")
+        print(f"WARNING: {dataset_name} set horizons DO NOT match the expected configuration!")
         print("Please check the exported datasets or your L_PRED/L_CTRL constants.")
 
 
@@ -128,12 +131,6 @@ def quat_to_6d(q):
     (first two columns of the rotation matrix).
     """
     w, x, y, z = q.unbind(dim=-1)
-    
-    # Normalize quaternion just to be safe before conversion
-    #norm = torch.sqrt(w**2 + x**2 + y**2 + z**2)
-    #if norm < 1e-8:
-    #    norm = 1e-8
-    #w, x, y, z = w / norm, x / norm, y / norm, z / norm
 
     # First column of rotation matrix (x-axis)
     r00 = 1.0 - 2.0 * (y**2 + z**2)
@@ -167,13 +164,15 @@ def convert_state_to_6d(tensor):
 #  DATASET CLASS
 # ===============================
 class UAVDataset(Dataset):
+    # Formats the inputs and outputs for PyTorch's DataLoader
     def __init__(self, states, ref_trajs, out_states, thrusts):
         self.n = len(states)
 
-        # Remove current position (indices 0:3 in 6D)
+        # Remove current position (indices 0:3 in 6D) from the state input 
+        # because the trajectory is already relative to the drone's position
         current_state_features = states[:, 3:]
 
-        # Flatten trajectories (N, L_TRAJ * 15)
+        # Flatten trajectories into a 1D vector (N, L_TRAJ * 15)
         ref_trajs_flat = ref_trajs.reshape(self.n, -1)
 
         self.inputs = torch.cat([current_state_features, ref_trajs_flat], dim=1)
@@ -211,9 +210,11 @@ class UAVNet(nn.Module):
             in_dim = h
         self.backbone = nn.Sequential(*layers)
 
+        # Divide the dimension size for the smaller thrust head
         head_hidden_dim = in_dim // head_dim_denom 
 
-        # HEAD FOR FULL PREDICTED HORIZON STATES (21 steps * 15 features)
+        # HEAD 1: Predicts the future physical states of the drone
+        # (21 steps * 15 features = 315 outputs)
         self.head_states = nn.Sequential(
             nn.Linear(in_dim, in_dim),
             nn.ReLU(),
@@ -221,7 +222,8 @@ class UAVNet(nn.Module):
             nn.Linear(in_dim, L_PRED * STATE_DIM_6D) 
         )
 
-        # HEAD FOR FULL THRUST HORIZON (20 steps)
+        # HEAD 2: Predicts the control thrusts required
+        # (20 steps = 20 outputs)
         self.head_thrust = nn.Sequential(
             nn.Linear(in_dim, head_hidden_dim),
             nn.ReLU(),
@@ -230,7 +232,9 @@ class UAVNet(nn.Module):
         )
 
     def forward(self, x):
+        # Pass input through the shared backbone first
         features = self.backbone(x)
+        # Branch out to predict states and thrusts simultaneously
         pred_states = self.head_states(features)
         pred_thrust = self.head_thrust(features)
         return pred_states, pred_thrust
@@ -242,11 +246,12 @@ def train_model(cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Training on device: {device}")
     
+    # Setup logging directory for TensorBoard and saved models
     log_dir = f"tensor_logs/full_state_N20/nmpc_training_{datetime.datetime.now().strftime('%Y.%m.%d_%H:%M:%S')}"
     os.makedirs(log_dir, exist_ok=True)
 
-
     def load_and_prep_multiple_datasets(filepaths):
+        # Utility to load multiple DAgger dataset files and combine them
         all_states, all_trajs_abs, all_out_states, all_thrusts = [], [], [], []
         folder_path = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
 
@@ -258,13 +263,13 @@ def train_model(cfg):
             print(f"Loading {filepath}...")
             module = torch.jit.load(folder_path+filepath)
             
+            # Extract parameters and buffers from the JIT module
             data = {}
             for name, param in module.named_parameters(recurse=False):
                 data[name] = param
             for name, buffer in module.named_buffers(recurse=False):
                 data[name] = buffer
             
-            # 3. Now safely access the data
             all_states.append(data["cur_state"].float())
             all_trajs_abs.append(data["trajectory"].float())
             all_out_states.append(data["pred_states"].float())
@@ -273,6 +278,7 @@ def train_model(cfg):
         if not all_states:
             raise FileNotFoundError("No valid dataset files were found in the provided list!")
 
+        # Merge all loaded datasets
         states = torch.cat(all_states, dim=0)
         trajs_abs = torch.cat(all_trajs_abs, dim=0)
         out_states = torch.cat(all_out_states, dim=0)
@@ -289,11 +295,10 @@ def train_model(cfg):
     verify_dataset_shapes(train_states, train_trajs_abs, train_out, train_thrust, dataset_name="Train")
     verify_dataset_shapes(val_states, val_trajs_abs, val_out, val_thrust, dataset_name="Validation")
 
-    # Calculate deltas for input trajectory.
+    # 1. CALCULATE DELTAS
     train_trajs = compute_trajectory_deltas(train_states, train_trajs_abs)
     val_trajs = compute_trajectory_deltas(val_states, val_trajs_abs)
 
-    # Calculate deltas for target predictions too.
     train_out = compute_trajectory_deltas(train_states, train_out)
     val_out = compute_trajectory_deltas(val_states, val_out)
 
@@ -307,7 +312,6 @@ def train_model(cfg):
     val_out = convert_state_to_6d(val_out)
 
     # 2. CALCULATE STATISTICS (INPUTS AND OUTPUTS)
-    print("\n--- Calculating Statistics ---")
     print("\n--- Calculating Statistics ---")
     stat_s_mean, stat_s_std = compute_stats(train_states)
     stat_t_mean, stat_t_std = compute_stats(train_trajs)
@@ -324,6 +328,7 @@ def train_model(cfg):
         "thr_mean": stat_thrust_mean.tolist(), "thr_std": stat_thrust_std.tolist()
     }
 
+    # Save stats so they can be loaded by the C++ code later for inference
     with open(os.path.join(log_dir, "config.json"), "w") as f:
         json.dump(stats_dict, f, indent=4)
         print("Statistics (Input & Output) saved to config.json")
@@ -344,6 +349,7 @@ def train_model(cfg):
     val_out_norm      = normalize_with_stats(val_out, stat_out_mean, stat_out_std)
     val_thrust_norm   = normalize_with_stats(val_thrust, stat_thrust_mean, stat_thrust_std)
 
+    # Package into PyTorch Dataset and DataLoader for easy batching
     train_dataset = UAVDataset(train_states_norm, train_trajs_norm, train_out_norm, train_thrust_norm)
     val_dataset = UAVDataset(val_states_norm, val_trajs_norm, val_out_norm, val_thrust_norm)
 
@@ -365,7 +371,6 @@ def train_model(cfg):
     inputs = train_dataset.inputs
     
     # 1. Find the global minimums and maximums for each feature across the dataset
-    # torch.min/max with dim=0 returns a tuple of (values, indices), so we take [0]
     min_vals = torch.min(inputs, dim=0)[0]
     max_vals = torch.max(inputs, dim=0)[0]
     
@@ -382,7 +387,6 @@ def train_model(cfg):
             npy_path = os.path.join(calib_dir, npy_name)
             np.save(npy_path, sample_tensor)
             
-            # Use absolute paths to prevent Pegasus silent failures
             absolute_npy_path = os.path.abspath(npy_path)
             f.write(f"{absolute_npy_path}\n")
             
@@ -398,15 +402,16 @@ def train_model(cfg):
         dropout_p=cfg["dropout_rate"]
     ).to(device)
     
-    # Custom Loss (Expects physical values)
     criterion = lf.CombinedLoss_SoftMAE(
-    rate_weight=cfg["rates_w"], 
-    thrust_weight=cfg["thrust_w"], 
-    scale=cfg["rel_scale"], 
-    relative_weight=cfg["rel_weight"])
+        rate_weight=cfg["rates_w"], 
+        thrust_weight=cfg["thrust_w"], 
+        scale=cfg["rel_scale"], 
+        relative_weight=cfg["rel_weight"]
+    )
+    # Standard Mean Squared Error for the rest of the states
     mse_criterion = nn.MSELoss()
     
-    # Logging losses
+    # Setup extra criterion objects purely for logging tracking metrics (unweighted, rates-only, thrust-only)
     criterion_unw = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_rates_only = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=0.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_thrust_only = lf.CombinedLoss_SoftMAE(rate_weight=0.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
@@ -418,7 +423,7 @@ def train_model(cfg):
     with open(os.path.join(log_dir, "model_structure.txt"), "w") as f:
         f.write(str(model))
 
-    # Prepare stats for denormalization inside loop (move to device)
+    # Prepare stats for denormalization inside loop
     out_mean_gpu = stat_out_mean.to(device)
     out_std_gpu = stat_out_std.to(device)
     thr_mean_gpu = stat_thrust_mean.to(device)
@@ -435,13 +440,14 @@ def train_model(cfg):
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
             
-            # Split target: (N, L_PRED * 15) and (N, L_CTRL)
+            # Split the target output back into states (L_PRED * 15) and thrusts (L_CTRL)
             states_cutoff = L_PRED * STATE_DIM_6D
             target_states_norm = y[:, :states_cutoff].view(-1, L_PRED, STATE_DIM_6D)
             target_thrust_norm = y[:, states_cutoff:]
 
             optimizer.zero_grad()
 
+            # Forward pass
             pred_states_norm, pred_thrust_norm = model(x)
             pred_states_norm = pred_states_norm.view(-1, L_PRED, STATE_DIM_6D)
 
@@ -451,10 +457,11 @@ def train_model(cfg):
             pred_thrust_phys = denormalize_with_stats(pred_thrust_norm, thr_mean_gpu, thr_std_gpu)
             target_thrust_phys = denormalize_with_stats(target_thrust_norm, thr_mean_gpu, thr_std_gpu)
 
-            # Slice states
+            # Extract rates (last 3 features in the 15D state)
             pred_rates = pred_states_phys[..., 12:15]
             target_rates = target_states_phys[..., 12:15]
             
+            # The remaining states (pos, rot, vel)
             pred_rest = pred_states_phys[..., :12]
             target_rest = target_states_phys[..., :12]
 
@@ -462,7 +469,9 @@ def train_model(cfg):
             loss_custom = criterion(pred_rates, target_rates, pred_thrust_phys, target_thrust_phys)
             loss_mse_rest = mse_criterion(pred_rest, target_rest)
 
+            # Combine MAE loss (rates + thrust) with MSE of remaining states
             loss = loss_custom + cfg["mse_w"] * loss_mse_rest
+            
             loss.backward()
             optimizer.step()
 
@@ -471,8 +480,10 @@ def train_model(cfg):
         avg_train_loss = total_loss / len(train_loader)
         train_loss_history.append(avg_train_loss)
 
+        # ===============================
         # Validation
-        model.eval()
+        # ===============================
+        model.eval() # Set to evaluation mode (disables dropout)
         total_val_loss = 0.0
         total_val_loss_unweighted = 0.0
         total_val_loss_rates_softRel = 0.0
@@ -499,14 +510,14 @@ def train_model(cfg):
                 pred_rest = pred_states_phys[..., :12]
                 target_rest = target_states_phys[..., :12]
 
-                # Validation Loss (Physical)
+                # Main Validation Loss
                 loss_custom = criterion(pred_rates, target_rates, pred_thrust_phys, target_thrust_phys)
                 loss_mse_rest = mse_criterion(pred_rest, target_rest)
                 loss = loss_custom + cfg["mse_w"] * loss_mse_rest
 
                 total_val_loss += loss.item()
                 
-                # Custom losses
+                # Logging custom isolated metrics
                 loss_unw = criterion_unw(pred_rates, target_rates, pred_thrust_phys, target_thrust_phys)
                 total_val_loss_unweighted += loss_unw.item()
                 
@@ -522,23 +533,26 @@ def train_model(cfg):
         avg_val_rates_custom = total_val_loss_rates_softRel / len(val_loader)
         avg_val_thrust_custom = total_val_loss_thrust_softRel / len(val_loader)
 
-        #LR scheduler update
+        # Step the Learning Rate scheduler based on validation loss
         scheduler.step(avg_val_loss)
         current_lr = optimizer.param_groups[0]['lr'] 
         
         val_loss_history.append(avg_val_loss)
 
-        # TensorBoard
+        # Log metrics to TensorBoard
         writer.add_scalar("Loss/Train", avg_train_loss, epoch)
         writer.add_scalar("Loss/Validation", avg_val_loss, epoch)
         writer.add_scalar("Cstm_Loss/Unweighted", avg_val_unweighted, epoch)
         writer.add_scalar("Cstm_Loss/Rates_Only", avg_val_rates_custom, epoch)
         writer.add_scalar("Cstm_Loss/Thrust_Only", avg_val_thrust_custom, epoch)
 
+        # Save the best performing model
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
+            # Save raw state dict
             torch.save(model.state_dict(), os.path.join(log_dir, "nmpc_traj_model.pth"))
 
+            # Trace and save as JIT model so it can be loaded in C++ environment easily
             model.eval() 
             example_input = torch.randn(1, train_dataset.inputs.shape[1]).to(device)
             scripted_model = torch.jit.trace(model, example_input)
@@ -549,7 +563,7 @@ def train_model(cfg):
 
     writer.close()
     
-    # Plot
+    # Plot final loss curve
     plt.figure(figsize=(8,5))
     plt.plot(train_loss_history, label="Train Loss")
     plt.plot(val_loss_history, label="Val Loss")
@@ -570,6 +584,7 @@ if __name__ == "__main__":
                         "dataset_DAgger_5_2g.pt", "dataset_DAgger_5_3g.pt", "dataset_DAgger_5_4g.pt",
                         "dataset_DAgger_6_2g.pt", "dataset_DAgger_6_3g.pt", "dataset_DAgger_6_4g.pt",
                         "dataset_DAgger_7_2g.pt", "dataset_DAgger_7_3g.pt", "dataset_DAgger_7_4g.pt"],
+                        
         "val_files": ["valset_DAgger_2g.pt", "valset_DAgger_3g.pt", "valset_DAgger_4g.pt"],
 
         "epochs": 35,
@@ -583,8 +598,6 @@ if __name__ == "__main__":
         "thrust_w": 1.0,
         "mse_w": 1.0, #weight of the rest of the predicted states (values which arent crucial to the control loop)
         "rel_scale": 0.01,  # DOES NOT MAKE SENSE TO USE UNLESS I 'UN-DELTA' THE OUTPUT!
-        "rel_weight": 0.0   # --||--
+        "rel_weight": 0.0   # --||-- -- 0.0 means NOT USED - !Pure MAE!
     }
     model = train_model(CONFIG)
-
-# try upping the rates weight to 20.0 to see if it improves the rates without screwing up the thrust

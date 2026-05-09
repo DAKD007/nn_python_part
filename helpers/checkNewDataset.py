@@ -21,7 +21,7 @@ def load_dataset(path):
 
     print()
 
-    # Now we can safely use it as dictionary
+    # Use it as dictionary
     N = data["pred_states"].shape[0]
     L_pred = data["pred_states"].shape[1]
     L_ctrl = data["combThrust"].shape[1]
@@ -29,7 +29,7 @@ def load_dataset(path):
     assert L_ctrl == L_pred - 1, \
         f"Mismatch! combThrust length {L_ctrl} != L_pred - 1 ({L_pred - 1})"
 
-    print("✔ Horizon consistency check passed.")
+    print("Horizon consistency check passed.")
     print(f"Dataset size: {N} samples\n")
 
     indices_to_print = [0, 1, N//4, N//3, N//2, N - 1] if N > 2 else list(range(N))
@@ -51,7 +51,6 @@ def load_dataset(path):
 
 
 if __name__ == "__main__":
-    # Change this to your file
     folder_path = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
     filename = "dataset_DAgger_1_4g.pt"
     file_path = folder_path+filename

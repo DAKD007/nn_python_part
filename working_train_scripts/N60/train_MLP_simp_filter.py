@@ -16,16 +16,7 @@ import loss_fns as lf
 # ===============================
 #  CONSTANTS
 # ===============================
-DRONESTATE_SIZE = 13
 VECTOR3_SIZE = 3
-VECTOR4_SIZE = 4
-FIXED_TRAJ_LEN = 61 
-
-# Horizon lengths
-L_TRAJ = 61 
-L_PRED = 61 
-L_CTRL = 60 
-STATE_DIM_6D = 15 
 
 class IDX:
     POS = slice(0, 3)    
@@ -108,7 +99,7 @@ def convert_state_to_6d(tensor):
     return torch.cat([pos, rot6d, vel, ome], dim=-1)
 
 # ===============================
-#  DATASET CLASS
+#  DATASET
 # ===============================
 class UAVDataset(Dataset):
     def __init__(self, states, ref_trajs, out_rates, thrusts, selected_steps=None):
@@ -286,12 +277,11 @@ def train_model(cfg):
     # Main loss runs on normalized values. 
     criterion = lf.CombinedLoss_SoftMAE(rate_weight=cfg["rates_w"], thrust_weight=cfg["thrust_w"], scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     
-    # Custom losses will still run on denormalized (physical) values for logging
+    # Custom losses still run on denormalized (physical) values for logging
     criterion_unw = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_rates_only = lf.CombinedLoss_SoftMAE(rate_weight=1.0, thrust_weight=0.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     criterion_thrust_only = lf.CombinedLoss_SoftMAE(rate_weight=0.0, thrust_weight=1.0, scale=cfg["rel_scale"], relative_weight=cfg["rel_weight"])
     
-    # Swapped to AdamW
     optimizer = optim.AdamW(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["l2_reg"])
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3, threshold=1e-2)
     writer = SummaryWriter(log_dir)
@@ -324,12 +314,12 @@ def train_model(cfg):
             
             pred_rates_norm, pred_thrust_norm = model(x)
 
-            # --- MAIN LOSS CALCULATED ON NORMALIZED DATA ---
+            # MAIN LOSS CALCULATED ON NORMALIZED DATA
             loss = criterion(pred_rates_norm, target_rates_norm, pred_thrust_norm, target_thrust_norm)
 
             loss.backward()
             
-            # --- APPLY GRADIENT CLIPPING ---
+            # APPLY GRADIENT CLIPPING
             if cfg.get("grad_clip", 0.0) > 0.0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=cfg["grad_clip"])
                 
@@ -360,7 +350,7 @@ def train_model(cfg):
                 loss = criterion(pred_rates_norm, target_rates_norm, pred_thrust_norm, target_thrust_norm)
                 total_val_loss += loss.item()
                 
-                # --- DENORMALIZE ONLY FOR LOGGING METRICS ---
+                # DENORMALIZE ONLY FOR LOGGING METRICS
                 pred_rates_phys = denormalize_with_stats(pred_rates_norm, out_mean_gpu, out_std_gpu)
                 pred_thrust_phys = denormalize_with_stats(pred_thrust_norm, thr_mean_gpu, thr_std_gpu)
                 target_rates_phys = denormalize_with_stats(target_rates_norm, out_mean_gpu, out_std_gpu)
@@ -437,9 +427,9 @@ if __name__ == "__main__":
         "dropout_rate": 0.1,
         
         # New Architecture Settings
-        "backbone_layers": [400],           # 1 Shared layer
-        "rates_head_layers": [300, 200],    # 2 Private layers for Rates
-        "thrust_head_layers": [200, 100],   # 2 Private layers for Thrust
+        "backbone_layers": [400],           # Shared layer
+        "rates_head_layers": [300, 200],    # Private layers for Rates
+        "thrust_head_layers": [200, 100],   # Private layers for Thrust
         
         # Optimizer protections
         "grad_clip": 1.0, 

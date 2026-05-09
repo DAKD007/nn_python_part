@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Simple helper to read waypoints created by `trajectory_gen(_upd).py` and
+Simple helper to read waypoints created by `trajectory_gen_xxx.py` and
 produce an interactive 3D plot using Plotly. Saves output to an HTML file.
 """
 import re
@@ -12,8 +12,8 @@ import plotly.graph_objects as go
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "waypoints_real_3.txt",
-    "line_color": "red"  # You can use standard color names or hex codes
+    "input_file": "waypoints_real_2_vert_soft.txt",
+    "line_color": "red"  # Can use standard color names or hex codes
 }
 
 # -----------------------------

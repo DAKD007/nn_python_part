@@ -42,9 +42,9 @@ def get_filtered_run_data(root_dir, tags, selected_runs=None, keyword=None):
 # --- Configuration ---
 ROOT_LOG_DIR = './tensor_logs' 
 
-# 1. OPTION A: Specify exact folder fragments you want (e.g., specific timestamps or sub-folders)
-# Set to [] if you want to use the keyword filter instead.
-SELECTED_RUNS = ["nmpc_training_2026.02.13_21:12:14", "nmpc_training_2026.02.14_20:26:03"] ## Best ones so far: "nmpc_2026.02.14_22:36:45", "nmpc_training_2026.02.13_21:12:14"
+# 1. OPTION A: Specify exact folder fragments (e.g., specific timestamps or sub-folders)
+# Set to [] to use the keyword filter instead.
+SELECTED_RUNS = ["nmpc_training_2026.02.13_21:12:14", "nmpc_training_2026.02.14_20:26:03"]
 
 # 2. OPTION B: Filter by keyword (only used if SELECTED_RUNS is empty)
 KEYWORD_FILTER = "transf_normOut" 
@@ -57,7 +57,7 @@ KEYWORD_FILTER = "transf_normOut"
 COMPARISON_METRICS = ["Loss/Val_OutState", "Cstm_Loss/Rates_Only"]
 SMOOTHING = 0.0
 HIGHLIGHT_UNWEIGHTED = False #Allows to show unweighted validation loss as the main validation loss metric
-SINGLE_RUN_TRAIN_VS_VAL = False #Allows plot the train and validation loss into 1 graph
+SINGLE_RUN_TRAIN_VS_VAL = False #Allows to plot the train and validation loss into 1 graph
 
 if __name__ == "__main__":
     data = get_filtered_run_data(ROOT_LOG_DIR, COMPARISON_METRICS, SELECTED_RUNS, KEYWORD_FILTER)
@@ -117,13 +117,13 @@ if __name__ == "__main__":
                         df_unw = metrics_dict["Cstm_Loss/Unweighted"]
                         smoothed_unw = df_unw['value'].ewm(alpha=1-SMOOTHING).mean()
                         
-                        # We grab the color assigned by matplotlib automatically
+                        # Grab the color assigned by matplotlib automatically
                         line, = ax.plot(df_unw['step'], smoothed_unw, 
                                         label=f"{display_name} (Unweighted)", 
                                         linewidth=2.5)
                         current_color = line.get_color() # Save the color!
                         
-                        # Plot raw data with the same color, very faded
+                        # Plot raw data with the same color
                         ax.plot(df_unw['step'], df_unw['value'], alpha=0.1, color=current_color)
 
                         # 2. Plot Weighted (Ghost) using the SAME color

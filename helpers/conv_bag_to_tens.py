@@ -15,7 +15,7 @@ class TelemetryDataModule(nn.Module):
         super().__init__()
         for key, tensor in data_dict.items():
             # Registering as a buffer ensures it is saved with the model state
-            # without requiring gradients (unlike parameters)
+            # without requiring gradients
             self.register_buffer(key, tensor)
 
 # ==============================================================================
@@ -23,13 +23,13 @@ class TelemetryDataModule(nn.Module):
 # ==============================================================================
 def extract_drone_state(state_msg):
     """
-    Converts a DroneStateMsg into a 13-element list matching your IDX structure.
+    Converts a DroneStateMsg into a 13-element list matching the IDX structure.
     """
     # Extracts the POS, ATT, VEL, and OME from DroneStateMsg 
     return [
         # POS 
         state_msg.pose.position.x, state_msg.pose.position.y, state_msg.pose.position.z,
-        # ATT 
+        # ATT - This might be wrong, an 'wxyz' might have been used, check later during usage
         state_msg.pose.orientation.x, state_msg.pose.orientation.y, state_msg.pose.orientation.z, state_msg.pose.orientation.w,
         # VEL 
         state_msg.twist.linear.x, state_msg.twist.linear.y, state_msg.twist.linear.z,
@@ -41,7 +41,6 @@ def extract_drone_state(state_msg):
 # MAIN CONVERSION LOGIC
 # ==============================================================================
 def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
-    # Automatically expand the '~' to the user's home directory
     bag_path = os.path.expanduser(bag_path)
     
     if not os.path.exists(bag_path):
@@ -51,7 +50,7 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
     print(f"Reading {bag_path}...")
     bag = rosbag.Bag(bag_path)
 
-    # Initialize lists to hold our sequential data
+    # Initialize lists to hold sequential data
     cur_states, ref_states = [], []
     low_t, high_t, high_r = [], [], []
     comput_times, b_rates_out, thrusts_out = [], [], []
@@ -133,7 +132,7 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
         "thrust_out": torch.tensor(thrusts_out, dtype=torch.float64),
     }
 
-    # Instantiate our dummy module with the data
+    # Instantiate dummy module with the data
     module = TelemetryDataModule(data_dict)
 
     # Script the module so it can be saved and loaded by torch.jit
@@ -142,9 +141,9 @@ def convert_rosbag_to_dataset(bag_path, topic_name, output_path):
     
     print(f"Success! Saved dataset to {output_path}")
 
-# Example Usage:
+# Usage:
 convert_rosbag_to_dataset(
-    "~/bag_files/real_flights_rtk/104_2026_04_02_11_56_05_inn_4g/_2026-04-02-11-57-05.bag", 
+    "~/bag_files/real_flights_rtk_2_soft/30_2026_04_02_19_47_19_inn_soft_3g/_2026-04-02-19-48-02.bag", # Bag to load
     "/uav59/control_manager/controller_module/Telemetry", #uav1 for simulation uav59 for real flights
-    "compRealFlight_1_simpRealFlight_rtk_4g.pt"
+    "compRealFlight_2_soft_simpRealFlight_3g.pt" # Saved file name
 )
