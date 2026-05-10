@@ -1,5 +1,7 @@
 ## Training scripts, helpers and visualiser connected to NMPC Approximation and Finite-Horizon LQR Approximation
  To use the scripts inside this repository, it is advised to install Pytorch, SciPy, and PyPlot in advance.
+
+ There is also a standard requirements.txt file, though it is not really recommended to use as it contains a lot of not utilized libraries and serves mostly for version compatibility check.
 ### convert_model folder
     This folder contains script to convert models created using the 'train_MLP_simple.py' into .onnx format needed for the VIM3 NPU SDK. This script is highly specific and needs to be updated if any changes to the NN structure, architecture or size were made.
 
