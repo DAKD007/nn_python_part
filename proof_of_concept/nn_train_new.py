@@ -193,9 +193,9 @@ def train_model(cfg):
     #plt.subplot(1, 2, 1)
     plt.plot(train_loss_history, label="Train Loss")
     plt.plot(val_loss_history, label="Val Loss")
-    plt.title("Loss vs Epoch")
+    plt.title("Loss over Epoch")
     plt.xlabel("Epoch")
-    plt.ylabel("MSE Loss")
+    plt.ylabel("MSE Loss [-]")
     plt.legend()
     plt.grid(True)
 

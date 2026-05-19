@@ -1,6 +1,6 @@
 '''
 Parts of this code were generated using LLMs, such as Gemini or ChatGPT!
-This is a non-critical script used for generaing comparison graphs and 3D heatmaps.
+This is a non-critical script used for generating comparison graphs and 3D heatmaps.
 '''
 
 import plotly.graph_objects as go
@@ -103,6 +103,11 @@ def load_and_prep_multiple_datasets(filepaths, config_dict=None):
     return all_datasets
 
 def get_core_name(filepath):
+    # Try to load custom legend name from configuration
+    config = DATASET_CONFIG.get(filepath, {})
+    if "legend_name" in config:
+        return config["legend_name"]
+
     parts = os.path.basename(filepath).split('_')
     if len(parts) > 2:
         return "NMPC" if parts[2].lower() == "nmpc" else parts[2]
@@ -130,9 +135,9 @@ COMP_MEDIAN_WINDOW = 55 # Computation time median window
 SMOOTH_ERROR = True
 ERROR_MEDIAN_WINDOW = 11
 SMOOTH_THRUST = True
-THRUST_MEDIAN_WINDOW = 11
+THRUST_MEDIAN_WINDOW = 3
 SMOOTH_BRATES = True
-BRATES_MEDIAN_WINDOW = 11
+BRATES_MEDIAN_WINDOW = 3
 
 MARKER_SIZE_3D = 4      
 MARKER_SIZE_2D = 30     
@@ -143,23 +148,41 @@ COLOR_HIGH_T = 'red'
 COLOR_HIGH_R = 'orange'
 
 DATASET_CONFIG = {
-    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_soft_3g.pt":  
+    "~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_rtk_2g.pt":  
     {
         "shift": [0.0, 0.0, 0.0],
-        "cut": 0,
-        "rotate_z_deg": 0.0
+        "cut": 10,
+        "rotate_z_deg": 0.0,
+        "legend_name": "simple state NN"
     },
-    "~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_soft_3g.pt": 
+    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_rtk_2g_fail_1.pt":  
     {
         "shift": [0.0, 0.0, 0.0],
-        "cut": 0,
-        "rotate_z_deg": 0.0
+        "cut": 10,
+        "rotate_z_deg": 0.0,
+        "legend_name": "NMPC, first flight"
+    },
+    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_rtk_2g_fail_2.pt":  
+    {
+        "shift": [0.0, 0.0, 0.0],
+        "cut": 10,
+        "rotate_z_deg": 0.0,
+        "legend_name": "NMPC, second flight"
     }
+    
+    #"~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_soft_3g.pt": 
+    #{
+    #    "shift": [0.0, 0.0, 0.0],
+    #    "cut": 0,
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "simple state NN"
+    #}
     #"compGazebo_2_nmpc_4g.pt": 
     #{
     #    "shift": [0.0, 0.0, 0.0], 
     #    "cut": 1600,
-    #    "rotate_z_deg": 0.0
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "Gazebo 4G"
     #}
 }
 
@@ -599,6 +622,7 @@ else:
     m_start_move, m_end_move = 0, len(m_moving)
 
 m_x_axis = np.arange(m_start_move, m_end_move)
+t_x_axis = m_x_axis / 100.0  # Convert to Time (s)
 
 aligned_approx_data = {}
 for name, data in approx_data.items():
@@ -669,21 +693,21 @@ for j in range(3):
     m_cur_e_slice = np.unwrap(m_cur_euler[m_start_move:m_end_move, j])
     
     # Plot Reference
-    axs[j].plot(m_x_axis, m_ref_e_slice, label='Reference' if j==0 else "", color='black', linestyle='--', linewidth=1.5, alpha=0.8)
+    axs[j].plot(t_x_axis, m_ref_e_slice, label='Reference' if j==0 else "", color='black', linestyle='--', linewidth=1.5, alpha=0.8)
     # Plot Master
-    axs[j].plot(m_x_axis, m_cur_e_slice, label=master_core if j==0 else "", color='blue', linewidth=1.5, alpha=0.8)
+    axs[j].plot(t_x_axis, m_cur_e_slice, label=master_core if j==0 else "", color='blue', linewidth=1.5, alpha=0.8)
     
 for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
     c, core_name, valid = COLORS_2D[i % len(COLORS_2D)], get_core_name(name), ~np.isnan(aligned_data['euler'][:, 0]) 
     if np.any(valid):
         for j in range(3):
-            axs[j].plot(m_x_axis[valid], aligned_data['euler'][valid, j], label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
+            axs[j].plot(t_x_axis[valid], aligned_data['euler'][valid, j], label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
 
 for j in range(3): 
     axs[j].set_ylabel(labels[j])
     axs[j].grid(True, linestyle=':', alpha=0.7)
     
-axs[2].set_xlabel("Master Step Index")
+axs[2].set_xlabel("Time (s)")
 fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98))
 plt.tight_layout()
 axs[0].set_title("Euler Angles Tracking (Actual vs Reference)")
@@ -695,15 +719,15 @@ plt.close()
 plt.figure(figsize=(10, 4))
 m_comp_slice = m_comp_time[m_start_move:m_end_move]
 m_comp_filtered = moving_median(m_comp_slice, COMP_MEDIAN_WINDOW)
-plt.plot(m_x_axis, m_comp_filtered, label=master_core, color='blue', linewidth=1.5, alpha=0.9)
+plt.plot(t_x_axis, m_comp_filtered, label=master_core, color='blue', linewidth=1.5, alpha=0.9)
 
 for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
     c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['comp'])
     if np.any(valid):
         a_comp_filtered = moving_median(aligned_data['comp'][valid], COMP_MEDIAN_WINDOW)
-        plt.plot(m_x_axis[valid], a_comp_filtered, label=get_core_name(name), color=c, linewidth=1.5, alpha=0.9)
+        plt.plot(t_x_axis[valid], a_comp_filtered, label=get_core_name(name), color=c, linewidth=1.5, alpha=0.9)
 
-plt.title(f'Computation Time (Median Filtered, Window={COMP_MEDIAN_WINDOW})'); plt.xlabel('Master Step Index'); plt.ylabel('Time (\u03BCs)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
+plt.title(f'Computation Time (Median Filtered, Window={COMP_MEDIAN_WINDOW})'); plt.xlabel('Time (s)'); plt.ylabel('Computation time (\u03BCs)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
 plt.savefig("computation_time.svg", format='svg', bbox_inches='tight')
 
 # Shared Error plotting function 
@@ -711,19 +735,19 @@ def plot_error_metric(master_slice, aligned_key, ylabel, title, filename):
     plt.figure(figsize=(10, 4))
     if SMOOTH_ERROR: master_slice = moving_median(master_slice, ERROR_MEDIAN_WINDOW)
     
-    auc_master = np.trapezoid(master_slice, x=m_x_axis)
-    plt.plot(m_x_axis, master_slice, label=f'{master_core} (AUC: {auc_master:.2f})', color='blue', linewidth=1.5, alpha=0.9)
+    auc_master = np.trapezoid(master_slice, x=t_x_axis)
+    plt.plot(t_x_axis, master_slice, label=f'{master_core} (AUC: {auc_master:.2f})', color='blue', linewidth=1.5, alpha=0.9)
 
     for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
         c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data[aligned_key])
         if np.any(valid):
             a_err = aligned_data[aligned_key][valid]
             if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
-            auc_val = np.trapezoid(a_err, x=m_x_axis[valid])
-            plt.plot(m_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
+            auc_val = np.trapezoid(a_err, x=t_x_axis[valid])
+            plt.plot(t_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
 
     plt.title(title)
-    plt.xlabel('Master Step Index')
+    plt.xlabel('Time (s)')
     plt.ylabel(ylabel)
     plt.legend(loc='best')
     plt.grid(True, linestyle=':', alpha=0.7)
@@ -739,9 +763,9 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
     if np.any(valid):
         a_err = aligned_data['error_to_master'][valid]
         if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
-        auc_val = np.trapezoid(a_err, x=m_x_axis[valid])
-        plt.plot(m_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
-plt.title(f'Approximation Tracking Error Relative to {master_core}{title_suffix_err}'); plt.xlabel('Master Step Index'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
+        auc_val = np.trapezoid(a_err, x=t_x_axis[valid])
+        plt.plot(t_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
+plt.title(f'Approximation Tracking Error Relative to {master_core}{title_suffix_err}'); plt.xlabel('Time (s)'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
 plt.savefig("tracking_error_to_master.svg", format='svg', bbox_inches='tight')
 
 # Path Error
@@ -778,7 +802,7 @@ def get_robust_ylim(data_list, pct=99.5, margin=0.25):
 plt.figure(figsize=(10, 4))
 m_thrust_slice = m_thrust_diff[m_start_move:m_end_move]
 if SMOOTH_THRUST: m_thrust_slice = moving_median(m_thrust_slice, THRUST_MEDIAN_WINDOW)
-plt.plot(m_x_axis, m_thrust_slice, label=master_core, color='blue', linewidth=1.0, alpha=0.8)
+plt.plot(t_x_axis, m_thrust_slice, label=master_core, color='blue', linewidth=1.0, alpha=0.8)
 all_thrust_data = [m_thrust_slice]
 
 for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
@@ -786,11 +810,11 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
     if np.any(valid):
         a_thr = aligned_data['thrust'][valid]
         if SMOOTH_THRUST: a_thr = moving_median(a_thr, THRUST_MEDIAN_WINDOW)
-        plt.plot(m_x_axis[valid], a_thr, label=get_core_name(name), color=c, linewidth=1.0, alpha=0.8)
+        plt.plot(t_x_axis[valid], a_thr, label=get_core_name(name), color=c, linewidth=1.0, alpha=0.8)
         all_thrust_data.append(a_thr)
 
-title_thr = f'Thrust Output Smoothness{" (Median Filtered)" if SMOOTH_THRUST else ""}'
-plt.xlabel('Master Step Index'); plt.ylabel('d(Thrust) / dt'); plt.legend(loc='upper right', bbox_to_anchor=(0.99, 0.99)); plt.grid(True, linestyle=':', alpha=0.7)
+title_thr = f'Thrust Output Smoothness'
+plt.xlabel('Time (s)'); plt.ylabel('d(Thrust) / dt'); plt.legend(loc='upper right', bbox_to_anchor=(0.99, 0.99)); plt.grid(True, linestyle=':', alpha=0.7)
 plt.title(title_thr); plt.savefig("thrust_smoothness_full.svg", format='svg', bbox_inches='tight')
 
 ylims = get_robust_ylim(all_thrust_data)
@@ -799,12 +823,12 @@ plt.title(title_thr + ' (Zoomed / Outliers Ignored)'); plt.savefig("thrust_smoot
 
 # GRAPH 4: Body Rates Smoothness
 fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
-labels, all_brates_data = ['X (Roll)', 'Y (Pitch)', 'Z (Yaw)'], [[], [], []]
+labels, all_brates_data = ['Roll', 'Pitch', 'Yaw'], [[], [], []]
 
 for j in range(3):
     m_br_slice = m_b_rates_diff[m_start_move:m_end_move, j]
     if SMOOTH_BRATES: m_br_slice = moving_median(m_br_slice, BRATES_MEDIAN_WINDOW)
-    axs[j].plot(m_x_axis, m_br_slice, label=master_core if j==0 else "", color='blue', linewidth=1.0, alpha=0.8)
+    axs[j].plot(t_x_axis, m_br_slice, label=master_core if j==0 else "", color='blue', linewidth=1.0, alpha=0.8)
     all_brates_data[j].append(m_br_slice)
     
 for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
@@ -813,18 +837,56 @@ for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
         for j in range(3):
             a_br_slice = aligned_data['b_rates'][valid, j]
             if SMOOTH_BRATES: a_br_slice = moving_median(a_br_slice, BRATES_MEDIAN_WINDOW)
-            axs[j].plot(m_x_axis[valid], a_br_slice, label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
+            axs[j].plot(t_x_axis[valid], a_br_slice, label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
             all_brates_data[j].append(a_br_slice)
 
 for j in range(3): axs[j].set_ylabel(f"d({labels[j]}) / dt"); axs[j].grid(True, linestyle=':', alpha=0.7)
-axs[2].set_xlabel("Master Step Index"); fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98)); plt.tight_layout()
+axs[2].set_xlabel("Time (s)"); fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98)); plt.tight_layout()
 
-title_br = f"Body Rates Output Smoothness{' (Median Filtered)' if SMOOTH_BRATES else ''}"
+title_br = f"Body Rates Output Smoothness"
 axs[0].set_title(title_br); plt.savefig("body_rates_smoothness_full.svg", format='svg', bbox_inches='tight')
 axs[0].set_title(title_br + " (Zoomed / Outliers Ignored)")
 for j in range(3):
     ylims = get_robust_ylim(all_brates_data[j])
     if ylims: axs[j].set_ylim(ylims)
 plt.savefig("body_rates_smoothness_zoomed.svg", format='svg', bbox_inches='tight'); plt.close()
+
+# ==============================================================================
+# SAVE COMPUTATION TIME STATS
+# ==============================================================================
+print("Saving computation time statistics...")
+with open("computation_time_stats.txt", "w") as f:
+    f.write("Computation Time Statistics:\n")
+    f.write("==============================\n")
+    
+    # Master dataset
+    m_avg = np.mean(m_comp_time)
+    m_med = np.median(m_comp_time)
+    m_max = np.max(m_comp_time)
+    m_var = np.var(m_comp_time)
+    m_top10_avg = np.mean(np.sort(m_comp_time)[-10:]) # Average of 10 highest
+    
+    f.write(f"{master_core}:\n")
+    f.write(f"  Average:     {m_avg:.2f} us\n")
+    f.write(f"  Median:      {m_med:.2f} us\n")
+    f.write(f"  Max:         {m_max:.2f} us\n")
+    f.write(f"  Variance:    {m_var:.2f} us^2\n")
+    f.write(f"  Top 10 Avg:  {m_top10_avg:.2f} us\n\n")
+    
+    # Approximation datasets
+    for name, data in approx_data.items():
+        a_core = get_core_name(name)
+        a_avg = np.mean(data['comp_time'])
+        a_med = np.median(data['comp_time'])
+        a_max = np.max(data['comp_time'])
+        a_var = np.var(data['comp_time'])
+        a_top10_avg = np.mean(np.sort(data['comp_time'])[-10:]) # Average of 10 highest
+        
+        f.write(f"{a_core}:\n")
+        f.write(f"  Average:     {a_avg:.2f} us\n")
+        f.write(f"  Median:      {a_med:.2f} us\n")
+        f.write(f"  Max:         {a_max:.2f} us\n")
+        f.write(f"  Variance:    {a_var:.2f} us^2\n")
+        f.write(f"  Top 10 Avg:  {a_top10_avg:.2f} us\n\n")
 
 print("All plots generated and saved successfully!")

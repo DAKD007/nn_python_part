@@ -1,0 +1,23 @@
+Computation Time Statistics:
+==============================
+simple state NN:
+  Average:     2117.49 us
+  Median:      1974.00 us
+  Max:         11163.00 us
+  Variance:    461225.99 us^2
+  Top 10 Avg:  8161.30 us
+
+NMPC, first flight:
+  Average:     2216.85 us
+  Median:      2011.00 us
+  Max:         12837.00 us
+  Variance:    696772.44 us^2
+  Top 10 Avg:  8816.10 us
+
+NMPC, second flight:
+  Average:     2408.11 us
+  Median:      2156.50 us
+  Max:         9757.00 us
+  Variance:    777705.88 us^2
+  Top 10 Avg:  7692.00 us
+

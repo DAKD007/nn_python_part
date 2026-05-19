@@ -57,9 +57,9 @@ def plot_and_save(xs, ys, zs, out_path, config):
     fig.update_layout(
         title="3D Waypoint Trajectory",
         scene=dict(
-            xaxis_title='X [m]',
-            yaxis_title='Y [m]',
-            zaxis_title='Z [m]'
+            xaxis_title='X (m)',
+            yaxis_title='Y (m)',
+            zaxis_title='Z (m)'
         ),
         margin=dict(l=0, r=0, b=0, t=40) # Tight margins so the plot fills the screen
     )

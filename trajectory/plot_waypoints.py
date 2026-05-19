@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 # -----------------------------
 CONFIG = {
     "input_file": "waypoints_real_2_vert_soft.txt",
-    "line_color": "red"  # You can use standard color names or hex codes
+    "line_color": "blue"  # You can use standard color names or hex codes
 }
 
 # -----------------------------
@@ -43,8 +43,8 @@ def plot_and_save(xs, ys, zs, out_path, config):
     ax = axes[0]
     ax.plot(xs, ys, '-o', markersize=3, color=color)
     ax.set_title('XY top-down')
-    ax.set_xlabel('X [m]')
-    ax.set_ylabel('Y [m]')
+    ax.set_xlabel('X (m)')
+    ax.set_ylabel('Y (m)')
     ax.grid(True)
     try:
         ax.axis('equal')
@@ -55,8 +55,8 @@ def plot_and_save(xs, ys, zs, out_path, config):
     ax = axes[1]
     ax.plot(xs, zs, '-o', markersize=3, color=color)
     ax.set_title('XZ side-view')
-    ax.set_xlabel('X [m]')
-    ax.set_ylabel('Z [m]')
+    ax.set_xlabel('X (m)')
+    ax.set_ylabel('Z (m)')
     ax.grid(True)
 
     plt.tight_layout()
