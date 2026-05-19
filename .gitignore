@@ -24,3 +24,6 @@ nn_project_env
 
 # Ignore all csv files
 *.csv
+
+#Ignore txt files in comparisons
+/visualisation/*.txt
