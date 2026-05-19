@@ -27,3 +27,4 @@ nn_project_env
 
 #Ignore txt files in comparisons
 /visualisation/*.txt
+visualisation/**/*.txt
