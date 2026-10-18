@@ -31,6 +31,8 @@
 
     'heatmap_comparison.py' is used to compare flown trajectories saved as PyTorch tensors, match them onto each other, plot them in 2D and 3D, and create all other used performance metric comparison graphs
 
+    'stats_dashboard.py' is a helper of 'heatmap_comparison.py'. It renders the statistics that go into 'stats.txt' as 'stats_dashboard.html' as well - a single self-contained page (just open it, no server needed) where you pick one metric and see every controller's value for it side by side, plus a scorecard of all metrics at once
+
 ## working_train_scripts
     This folder contain the main NN training scripts used for training. The N20 folder contains script used for training on the standard prediction horizon of N = 20, while the N60 folder contains one used on the extended prediction horizon of N = 60.
 

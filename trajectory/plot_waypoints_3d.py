@@ -12,7 +12,7 @@ import plotly.graph_objects as go
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "waypoints_real_2_vert_soft.txt",
+    "input_file": "waypoints.txt",
     "line_color": "red"  # Can use standard color names or hex codes
 }
 

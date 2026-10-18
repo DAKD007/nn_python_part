@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Simple helper to read waypoints created by `trajectory_gen_xxx.py` and
-produce two plots (XY top-down and XZ side-view). Saves output to an SVG.
+produce two plots (XY top-down and Z along path). Saves output to an SVG.
 """
+import math
 import re
 import os
 import sys
@@ -14,7 +15,7 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # -----------------------------
 CONFIG = {
-    "input_file": "waypoints_real_2_vert_soft.txt",
+    "input_file": "waypoints.txt",
     "line_color": "blue"  # You can use standard color names or hex codes
 }
 
@@ -51,11 +52,15 @@ def plot_and_save(xs, ys, zs, out_path, config):
     except Exception:
         pass
 
-    # XZ side-view
+    # Z along path (cumulative 3D distance travelled)
+    dist = [0.0]
+    for i in range(1, len(xs)):
+        dist.append(dist[-1] + math.dist((xs[i-1], ys[i-1], zs[i-1]), (xs[i], ys[i], zs[i])))
+
     ax = axes[1]
-    ax.plot(xs, zs, '-o', markersize=3, color=color)
-    ax.set_title('XZ side-view')
-    ax.set_xlabel('X (m)')
+    ax.plot(dist, zs, '-o', markersize=3, color=color)
+    ax.set_title('Z along path')
+    ax.set_xlabel('Distance travelled (m)')
     ax.set_ylabel('Z (m)')
     ax.grid(True)
 

@@ -2,13 +2,30 @@ import random
 import math
 import matplotlib.pyplot as plt
 
+from bias_check import analyze, print_report
+
 # -----------------------------
 # CONFIG
 # -----------------------------
 
 CONFIG = {
     # ===== TRAJECTORY SEGMENTS =====
-    "num_segments": 30, #200 for new DAgger datasets, 100 for validation
+    "num_segments": 100, #200 for new DAgger datasets, 100 for validation
+    "seed": None,        # int for a reproducible trajectory
+
+    # ===== BIAS CONTROL =====
+    "debias": {
+        "enabled": True,             # False = original generator behaviour (all options below ignored)
+        "random_orientation": True,  # randomly rotate + mirror every maneuver (removes built-in direction/chirality)
+        "balanced_sampling": True,   # per maneuver type: exactly equal mirrored/normal counts and rotations
+                                     # spread evenly over the circle, shuffled over the whole trajectory
+        "best_of_n": 100,            # generate N candidates, keep the least biased one (1 = off), ~3 ms each
+        "centroid_weight": 0.25,     # weight of the xy centroid offset (fraction of half box) in the score; 0 = ignore
+        "balance_z": True,          # z trend counts exactly match z_trend_probabilities over the whole
+                                     # trajectory (shuffled), and altitude balance around z_reference is scored
+        "z_reference": None,         # altitude for the z balance; None = middle of z bounds
+    },
+    "bias_report": True,             # print bias metrics of the final trajectory
 
     # ===== SPATIAL BOUNDS =====
     "x_min": -45, #-45
@@ -18,10 +35,13 @@ CONFIG = {
     "z_min": 3, #3
     "z_max": 30, #30
 
+    # ===== START POSITION =====
+    "start": (0.0, 0.0, 15.0),  # (x, y, z) the trajectory starts from
+
     # ===== ALTITUDE (Z) CONFIGURATION =====
     "z_segment_length": {
         "min": 2,
-        "max": 10,
+        "max": 7,
     },
     "z_change": {
         "up": (2, 5),
@@ -29,17 +49,22 @@ CONFIG = {
         "flat": (-0.0, 0.0),
     },
     "z_trend_probabilities": {
-        "up": 0.15, #0.15
-        "down": 0.15, #0.15
-        "flat": 0.7, #0.7
+        "up": 0.3, #0.15
+        "down": 0.3, #0.15
+        "flat": 0.4, #0.7
     },
 
     # ===== ALTITUDE INTERPOLATION =====
     "interpolation_probabilities": {
-        "linear": 0.4,
-        "sigmoid": 0.6,
+        "linear": 0.3,
+        "sigmoid": 0.45,
+        "step": 0.25,    # sudden jump, then hold for the rest of the segment
     },
     "easing_power": 2.0,
+    "z_step": {
+        "length": (1, 2),   # waypoints over which the jump happens
+        "change": (4, 10),  # |dz| of a jump (replaces z_change up/down)
+    },
 
     # ===== REPULSION  SETTINGS =====
     "repulsion": {
@@ -52,8 +77,8 @@ CONFIG = {
     "maneuver_probabilities": {
         "straight": 2.0, #2.0/1.0
         "turn": 1.0,    #1.0/1.0
-        "eight": 0.01,  #0.01/1.0
-        "spiral": 0.01, #0.01/1.0
+        "eight": 0.1,  #0.01/1.0
+        "spiral": 0.1, #0.01/1.0
     },
 
     # ===== STRAIGHT =====
@@ -115,6 +140,59 @@ def linear_interpolate(start, end, t):
     return start + (end - start) * t
 
 
+# -----------------------------
+# BIAS CONTROL
+# -----------------------------
+
+def debias_on(cfg, key):
+    return cfg["debias"]["enabled"] and cfg["debias"][key]
+
+
+# Balancing is done over the whole trajectory, not in small windows: all draws of one kind
+# are dealt from a single exactly balanced, shuffled list. Totals come out balanced, while
+# consecutive draws stay almost independent (e.g. left-left-left remains possible).
+
+def balanced_shuffle(items, n):
+    """n draws spread evenly over items (remainder picked at random, no repeats), shuffled."""
+    out = list(items) * (n // len(items)) + random.sample(list(items), n % len(items))
+    random.shuffle(out)
+    return out
+
+
+def balanced_weighted(weight_dict, n):
+    """n draws with counts as close as possible to n * weight (largest share floored,
+    remainder picked at random without repeats), shuffled."""
+    total = sum(weight_dict.values())
+    out = [k for k, w in weight_dict.items() for _ in range(int(n * w / total))]
+    out += random.sample(list(weight_dict), n - len(out))
+    random.shuffle(out)
+    return out
+
+
+class OrientationSampler:
+    """Rotation angle and mirror sign for each maneuver of a pre-drawn sequence."""
+
+    def __init__(self, cfg, names):
+        self.random = debias_on(cfg, "random_orientation")
+        self.balanced = debias_on(cfg, "balanced_sampling")
+        self.counts = {name: names.count(name) for name in set(names)}
+        self.plans = {}
+        if self.random and self.balanced:
+            for name, n in self.counts.items():
+                # One angle sector of width 2*pi/n per occurrence, in random order
+                self.plans[name] = list(zip(balanced_shuffle(range(n), n),
+                                            balanced_shuffle([1, -1], n)))
+
+    def sample(self, name):
+        if not self.random:
+            # Original behaviour: fixed orientation, only turns pick a side
+            return 0.0, (random.choice([1, -1]) if name == "turn" else 1)
+        if self.balanced:
+            sector, mirror = self.plans[name].pop()
+            return (sector + random.random()) * 2 * math.pi / self.counts[name], mirror
+        return random.uniform(0, 2 * math.pi), random.choice([1, -1])
+
+
 # ----------------------------------------------------
 # BORDER REPULSION
 # ----------------------------------------------------
@@ -160,75 +238,69 @@ def apply_border_repulsion(x, y, cfg):
 # -----------------------------
 # XY MANEUVERS (WITH REPULSION)
 # -----------------------------
+# Each maneuver returns offsets in a canonical frame (turn/spiral counter-clockwise);
+# place() mirrors, rotates and translates them, then applies border repulsion.
 
-def generate_straight(x, y, cfg):
+def place(offsets, x, y, theta, mirror, cfg):
+    c, s = math.cos(theta), math.sin(theta)
+    xs, ys = [], []
+    for ox, oy in offsets:
+        ox *= mirror
+        px = x + c * ox - s * oy
+        py = y + s * ox + c * oy
+        px, py = apply_border_repulsion(px, py, cfg)
+        xs.append(px)
+        ys.append(py)
+
+    return xs, ys
+
+
+def generate_straight(cfg):
     res = cfg["straight"]["resolution"]
     dx = random.uniform(cfg["straight"]["length_min"], cfg["straight"]["length_max"])
     dy = random.uniform(cfg["straight"]["length_min"], cfg["straight"]["length_max"])
 
-    xs, ys = [], []
-    for i in range(res):
-        t = i / (res - 1)
-        px = x + dx * t
-        py = y + dy * t
-        px, py = apply_border_repulsion(px, py, cfg)
-        xs.append(px)
-        ys.append(py)
-
-    return xs, ys
+    return [(dx * i / (res - 1), dy * i / (res - 1)) for i in range(res)]
 
 
-def generate_turn(x, y, cfg):
+def generate_turn(cfg):
     res = cfg["turn"]["resolution"]
     radius = random.uniform(cfg["turn"]["radius_min"], cfg["turn"]["radius_max"])
     angle = random.uniform(cfg["turn"]["angle_min"], cfg["turn"]["angle_max"])
-    direction = random.choice([1, -1])
 
-    xs, ys = [], []
+    offsets = []
     for i in range(res):
         a = angle * (i / (res - 1))
-        px = x + radius * math.cos(a) * direction
-        py = y + radius * math.sin(a)
-        px, py = apply_border_repulsion(px, py, cfg)
-        xs.append(px)
-        ys.append(py)
+        offsets.append((radius * math.cos(a), radius * math.sin(a)))
 
-    return xs, ys
+    return offsets
 
 
-def generate_eight(x, y, cfg):
+def generate_eight(cfg):
     res = cfg["eight"]["resolution"]
     size = random.uniform(cfg["eight"]["size_min"], cfg["eight"]["size_max"])
 
-    xs, ys = [], []
+    offsets = []
     for i in range(res):
         a = 2 * math.pi * (i / (res - 1))
-        px = x + size * math.sin(a)
-        py = y + size * math.sin(a) * math.cos(a)
-        px, py = apply_border_repulsion(px, py, cfg)
-        xs.append(px)
-        ys.append(py)
+        offsets.append((size * math.sin(a), size * math.sin(a) * math.cos(a)))
 
-    return xs, ys
+    return offsets
 
 
-def generate_spiral(x, y, cfg):
+def generate_spiral(cfg):
     res = cfg["spiral"]["resolution"]
     r_start = random.uniform(cfg["spiral"]["radius_min"], cfg["spiral"]["radius_max"])
     r_end = random.uniform(1, r_start)
     turns = random.uniform(cfg["spiral"]["turns_min"], cfg["spiral"]["turns_max"])
 
-    xs, ys = [], []
+    offsets = []
     for i in range(res):
         a = turns * 2 * math.pi * (i / (res - 1))
         r = r_start + (r_end - r_start) * (i / (res - 1))
-        px = x + r * math.cos(a)
-        py = y + r * math.sin(a)
-        px, py = apply_border_repulsion(px, py, cfg)
-        xs.append(px)
-        ys.append(py)
+        offsets.append((r * math.cos(a), r * math.sin(a)))
 
-    return xs, ys
+    return offsets
 
 
 MANEUVERS = {
@@ -252,24 +324,38 @@ def generate_smooth_z(num_points, cfg, start_z=None):
     seg_min = cfg["z_segment_length"]["min"]
     seg_max = cfg["z_segment_length"]["max"]
 
-    while len(zs) < num_points:
+    # Segment lengths are drawn up front so the number of z segments is known for balancing
+    seg_lens = []
+    while 1 + sum(seg_lens) < num_points:
+        seg_lens.append(random.randint(seg_min, seg_max))
 
-        seg_len = random.randint(seg_min, seg_max)
-        trend = weighted_choice(cfg["z_trend_probabilities"])
+    if debias_on(cfg, "balance_z"):
+        trends = balanced_weighted(cfg["z_trend_probabilities"], len(seg_lens))
+    else:
+        trends = [weighted_choice(cfg["z_trend_probabilities"]) for _ in seg_lens]
 
-        if trend == "up":
-            target_z = z + random.uniform(*cfg["z_change"]["up"])
-        elif trend == "down":
-            target_z = z - random.uniform(*cfg["z_change"]["down"])
-        else:
-            target_z = z + random.uniform(*cfg["z_change"]["flat"])
+    for seg_len, trend in zip(seg_lens, trends):
 
-        target_z = clamp(target_z, cfg["z_min"], cfg["z_max"])
         interp = weighted_choice(cfg["interpolation_probabilities"])
 
+        if interp == "step" and trend != "flat":
+            change = random.uniform(*cfg["z_step"]["change"])
+        else:
+            change = random.uniform(*cfg["z_change"][trend])
+
+        target_z = z - change if trend == "down" else z + change
+        target_z = clamp(target_z, cfg["z_min"], cfg["z_max"])
+
+        # Steps reach the target within a few waypoints and hold; ramps use the whole segment
+        if interp == "step":
+            ramp_len = min(random.randint(*cfg["z_step"]["length"]), seg_len)
+        else:
+            ramp_len = seg_len
+
+        # Start at i=1: the i=0 point equals the previous segment's last point
         segment = []
-        for i in range(seg_len):
-            t = i / max(1, seg_len - 1)
+        for i in range(1, seg_len + 1):
+            t = min(1.0, i / ramp_len)
             if interp == "sigmoid":
                 val = sigmoid_interpolate(z, target_z, t, cfg["easing_power"])
             else:
@@ -287,24 +373,60 @@ def generate_smooth_z(num_points, cfg, start_z=None):
 # -----------------------------
 
 def generate_agile_trajectory(cfg):
-    x, y, z = 0.0, 0.0, 15.0
+    x, y, z = cfg["start"]
     all_x, all_y = [], []
-    sequence = []
+    sequence = []  # (maneuver name, mirror sign)
 
-    for _ in range(cfg["num_segments"]):
-        name = weighted_choice(cfg["maneuver_probabilities"])
-        sequence.append(name)
+    # Maneuvers are drawn up front so orientations can be balanced over the whole trajectory
+    names = [weighted_choice(cfg["maneuver_probabilities"]) for _ in range(cfg["num_segments"])]
+    orient = OrientationSampler(cfg, names)
 
-        xs, ys = MANEUVERS[name](x, y, cfg)
+    for name in names:
+        theta, mirror = orient.sample(name)
+        sequence.append((name, mirror))
+
+        xs, ys = place(MANEUVERS[name](cfg), x, y, theta, mirror, cfg)
         all_x.extend(xs)
         all_y.extend(ys)
 
         x, y = xs[-1], ys[-1]
 
     zs = generate_smooth_z(len(all_x), cfg, start_z=z)
-    waypoints = list(zip(all_x, all_y, zs))
+    waypoints = remove_duplicates(list(zip(all_x, all_y, zs)))
 
     return waypoints, sequence
+
+
+def remove_duplicates(waypoints, tol=0.05):
+    cleaned = [waypoints[0]]
+    for prev, p in zip(waypoints, waypoints[1:]):
+        if sum(abs(a - b) for a, b in zip(p, prev)) > tol:
+            cleaned.append(p)
+    return cleaned
+
+
+def generate_least_biased(cfg):
+    """Best-of-N: generate candidates and keep the one with the lowest bias score."""
+    n = cfg["debias"]["best_of_n"] if cfg["debias"]["enabled"] else 1
+    z_ref = cfg["debias"]["z_reference"]
+    if z_ref is None:
+        z_ref = (cfg["z_min"] + cfg["z_max"]) / 2
+    xy_bounds = (cfg["x_min"], cfg["x_max"], cfg["y_min"], cfg["y_max"])
+    centroid_weight = cfg["debias"]["centroid_weight"] if cfg["debias"]["enabled"] else 0.0
+    candidates = []
+    for _ in range(max(1, n)):
+        waypoints, sequence = generate_agile_trajectory(cfg)
+        stats = analyze(waypoints, include_z=debias_on(cfg, "balance_z"), z_ref=z_ref,
+                        xy_bounds=xy_bounds, centroid_weight=centroid_weight)
+        candidates.append((stats, waypoints, sequence))
+    return min(candidates, key=lambda c: c[0]["score"])
+
+
+def print_orientation_counts(sequence):
+    print("  maneuver orientation       : " + ", ".join(
+        f"{name} {sum(m == 1 for n, m in sequence if n == name)} normal"
+        f" / {sum(m == -1 for n, m in sequence if n == name)} mirrored"
+        for name in MANEUVERS if any(n == name for n, _ in sequence)))
 
 
 # -----------------------------
@@ -316,6 +438,11 @@ def plot_trajectory_2d(waypoints):
     ys = [p[1] for p in waypoints]
     zs = [p[2] for p in waypoints]
 
+    # Cumulative 3D path length along the trajectory
+    dist = [0.0]
+    for a, b in zip(waypoints, waypoints[1:]):
+        dist.append(dist[-1] + math.dist(a, b))
+
     plt.figure(figsize=(14, 6))
 
     # XY
@@ -325,11 +452,11 @@ def plot_trajectory_2d(waypoints):
     plt.xlabel("X [m]"); plt.ylabel("Y [m]")
     plt.axis("equal"); plt.grid(True)
 
-    # XZ
+    # Z along path
     plt.subplot(1, 2, 2)
-    plt.plot(xs, zs)
-    plt.title("XZ (side)")
-    plt.xlabel("X [m]"); plt.ylabel("Z [m]")
+    plt.plot(dist, zs, marker=".", markersize=3)
+    plt.title("Z along path")
+    plt.xlabel("Distance travelled [m]"); plt.ylabel("Z [m]")
     plt.grid(True)
 
     plt.tight_layout()
@@ -340,21 +467,14 @@ def plot_trajectory_2d(waypoints):
 # RUN
 # -----------------------------
 
-waypoints, sequence = generate_agile_trajectory(CONFIG)
+if CONFIG["seed"] is not None:
+    random.seed(CONFIG["seed"])
 
-# Remove duplicates
-cleaned = []
-for i in range(len(waypoints)):
-    if i == 0:
-        cleaned.append(waypoints[i])
-    else:
-        dx = abs(waypoints[i][0] - waypoints[i-1][0])
-        dy = abs(waypoints[i][1] - waypoints[i-1][1])
-        dz = abs(waypoints[i][2] - waypoints[i-1][2])
-        if dx + dy + dz > 0.05:
-            cleaned.append(waypoints[i])
+stats, waypoints, sequence = generate_least_biased(CONFIG)
 
-waypoints = cleaned
+if CONFIG["bias_report"]:
+    print_report(stats)
+    print_orientation_counts(sequence)
 
 with open("waypoints.txt", "w") as f:
     for p in waypoints:

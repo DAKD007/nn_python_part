@@ -1,106 +1,248 @@
-'''
-Parts of this code were generated using LLMs, such as Gemini or ChatGPT!
-This is a non-critical script used for generating comparison graphs and 3D heatmaps.
-'''
+"""Compare a master controller log against one or more approximations of it.
 
-import plotly.graph_objects as go
+Every dataset is a TorchScript file holding one logged flight. The first entry of
+DATASET_CONFIG is the master (usually NMPC), the rest are the approximations
+compared against it. Outputs, written to the current directory:
+
+    trajectory_comparison.html      3D trajectories, coloured by tracking error
+    top_down_trajectories.svg       X-Y view with heading arrows
+    tracking_*.svg                  per-metric error plots over time
+    computation_time.svg            solver / inference time
+    thrust_*.svg, body_rates_*.svg  control output smoothness
+    stats.txt                       the numbers behind the plots
+    stats_dashboard.html            the same numbers, one metric at a time, side by side
+"""
+
+import math
+import os
+
 import matplotlib.pyplot as plt
 import numpy as np
-import os
+import plotly.graph_objects as go
 import torch
-import math
 from scipy.spatial.transform import Rotation as R
-from scipy.spatial import cKDTree
+
+from stats_dashboard import StatsCollector, write_dashboard
 
 # ==============================================================================
-# DATA STRUCTURES
+# CONFIGURATION
+# ==============================================================================
+DATA_FOLDER = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
+
+QUAT_FORMAT = 'wxyz'
+
+MAX_ERROR_THRESHOLD = 1.0
+
+CSV_DT = 0.01                   # [s] csv_tracker time_delta
+CLOCK_MATCH_TOL = 0.05          # [m] a ref_state further than this from the CSV (e.g. fly-to-start) carries no time
+CLOCK_VEL_TOL = 0.5             # [m/s] ...and so does one whose velocity disagrees with the CSV row
+CLOCK_MIN_SPEED = 0.5           # [m/s] slower than this the CSV rows are too close together to tell apart
+CLOCK_EDGE_STEPS = 100          # control steps next to each end of the trajectory the hover's rate is taken from
+PATH_SEARCH_SPAN_S = 3.0        # [s] how far along the CSV the path error may slide from the reference point
+
+# Statistics output
+STATS_FILENAME = "stats.txt"
+DASHBOARD_FILENAME = "stats_dashboard.html"
+STATS_WINDOW = "padded"                     # 'padded' (same span as the plots) | 'moving' | 'full'
+POS_ERROR_THRESHOLDS = [0.1, 0.25, 0.5]     # [m] steps counted outside these 3D error bounds
+TRACK_FRAME_MIN_SPEED = 0.5                 # [m/s] min reference speed for the along/cross-track split
+SPEED_BINS = [0.0, 2.0, 4.0, 6.0, np.inf]   # [m/s] reference speed buckets for the error-vs-speed table
+
+ARROW_INTERVAL_3D = 40
+ARROW_INTERVAL_2D = 80
+ARROW_SIZE_3D = 0.2
+ARROW_SCALE_2D = 50
+
+HOVER_PAD_START_S = 2.0         # [s] the 'padded' window starts this long before the trajectory...
+HOVER_PAD_END_S = 3.5           # [s] ...and ends this long after it, the same span for every run
+
+COMP_MEDIAN_WINDOW = 55 # Computation time median window
+SMOOTH_ERROR = True
+ERROR_MEDIAN_WINDOW = 11
+SMOOTH_THRUST = True
+THRUST_MEDIAN_WINDOW = 3
+SMOOTH_BRATES = True
+BRATES_MEDIAN_WINDOW = 3
+
+MARKER_SIZE_3D = 4
+MARKER_SIZE_2D = 30
+
+COLORS_2D = ['red', 'green', 'orange', 'purple']
+
+# Dashboard series colours, (light mode, dark mode) per run in DATASET_CONFIG order.
+# Colour-blind checked as a set; to make the SVG plots match, set
+# COLORS_2D = [c[0] for c in DASHBOARD_COLORS[1:]] above.
+DASHBOARD_COLORS = [
+    ('#2a78d6', '#3987e5'),     # blue    - master
+    ('#eb6834', '#d95926'),     # orange
+    ('#1baf7a', '#199e70'),     # aqua
+    ('#eda100', '#c98500'),     # yellow
+    ('#e87ba4', '#d55181'),     # magenta
+    ('#4a3aa7', '#9085e9'),     # violet
+]
+COLOR_LOW_T = 'cyan'
+COLOR_HIGH_T = 'red'
+COLOR_HIGH_R = 'orange'
+
+# (flag key, colour, legend label) - constraint violations, drawn in both the 3D and 2D views
+VIOLATIONS = [
+    ('lt_idx', COLOR_LOW_T, 'Viol: Low Thrust'),
+    ('ht_idx', COLOR_HIGH_T, 'Viol: High Thrust'),
+    ('hr_idx', COLOR_HIGH_R, 'Viol: High Rates'),
+]
+
+# The trajectory every run flew, as the csv_tracker read it. The tracker publishes the row for the
+# current ROS time (one row per CSV_DT), so the row a logged ref_state sits on tells when that sample
+# was taken: this is the time base of every run (the logs are not reliably 100 Hz), and the CSV
+# points are the path the geometric path error is measured against.
+REFERENCE_CSV = "~/git/fast_nmpc/.gitman/csv_tracker/trajectories/myTrajs/RL_val_4g.csv"
+DATASET_CONFIG = {
+
+    "compGazebo_RLTraj_NMPC_4g.pt":
+    {
+        "shift": [0.0, 0.0, 0.0],
+        "cut": 1500,
+        "rotate_z_deg": 0.0,
+        "legend_name": "NMPC"
+    },
+    "compGazebo_RLTraj_PPO_63_4g.pt":
+    {
+        "shift": [0.0, 0.0, 0.0],
+        "cut": 900,
+        "rotate_z_deg": 0.0,
+        "legend_name": "RL_63"
+    },
+    #"compGazebo_PPO_65_4g.pt":
+    #{
+    #    "shift": [0.0, 0.0, 0.0],
+    #    "cut": 1000,
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "RL_65"
+    #},
+    #"compGazebo_PPO_71_4g.pt":
+    #{
+    #    "shift": [0.0, 0.0, 0.0],
+    #    "cut": 1500,
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "RL_71"
+    #},
+    "~/IL_RL_ws/src/rl_controller/data/compGazebo_RL_76_4g.pt":
+    {
+        "shift": [0.0, 0.0, 0.0],
+        "cut": 500,
+        "rotate_z_deg": 0.0,
+        "legend_name": "RL_74"
+    },
+    "compGazebo_RLTraj_IL_4g.pt":
+    {
+        "shift": [0.0, 0.0, 0.0],
+        "cut": 500,
+        "rotate_z_deg": 0.0,
+        "legend_name": "IL"
+    },
+
+
+
+    #"~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_soft_3g.pt":
+    #{
+    #    "shift": [0.0, 0.0, 0.0],
+    #    "cut": 0,
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "simple state NN"
+    #}
+    #"compGazebo_2_nmpc_4g.pt":
+    #{
+    #    "shift": [0.0, 0.0, 0.0],
+    #    "cut": 1600,
+    #    "rotate_z_deg": 0.0,
+    #    "legend_name": "Gazebo 4G"
+    #}
+}
+
+file_list = list(DATASET_CONFIG.keys())
+
+# ==============================================================================
+# DATA LOADING
 # ==============================================================================
 class IDX:
-    POS = slice(0, 3)    
-    ATT = slice(3, 7)    
-    VEL = slice(7, 10)   
-    OME = slice(10, 13)  
+    POS = slice(0, 3)
+    ATT = slice(3, 7)
+    VEL = slice(7, 10)
+    OME = slice(10, 13)
     SIZE = 13
 
-class DroneState:
-    def __init__(self, state_tensor):
-        self.pos = state_tensor[IDX.POS]
-        self.att = state_tensor[IDX.ATT]
-        self.vel = state_tensor[IDX.VEL]
-        self.ome = state_tensor[IDX.OME]
+# canonical name -> the names it may show up under in a logged module (older logs differ)
+LOG_KEYS = {
+    'cur_state': ('cur_state',),
+    'ref_state': ('ref_state',),
+    'lt':        ('low_thrust_flag',),
+    'ht':        ('high_thrust_flag',),
+    'hr':        ('body_rates_flag', 'nody_rates_flag'),
+    'comp_time': ('comput_time',),
+    'b_rates':   ('b_rates_out', 'body_rates_out'),
+    'thrust':    ('thrust_out',),
+}
 
-class CompStruct:
-    def __init__(self, cur_state_tensor, ref_state_tensor, low_t, high_t, high_r, comput_time, b_rates_out, thrust_out):
-        self.cur_state = DroneState(cur_state_tensor)
-        self.ref_state = DroneState(ref_state_tensor)
-        self.low_t = int(low_t.item())
-        self.high_t = int(high_t.item())
-        self.high_r = int(high_r.item())
-        
-        self.comput_time = comput_time.item()
-        self.b_rates_out = b_rates_out.cpu().numpy()
-        self.thrust_out = thrust_out.item()
+# only some loggers write these
+OPTIONAL_LOG_KEYS = {
+    'timestamp': ('timestamp',),
+}
 
-def load_and_prep_multiple_datasets(filepaths, config_dict=None):
-    if config_dict is None: config_dict = {}
-    default_folder_path = "/home/horna/nmpc_workspace/src/fast_nmpc/packages/controller_module/data/"
-    all_datasets = {}
+def load_datasets(filepaths, config_dict):
+    """Load each logged run into a dict of tensors, applying its 'cut' and 'shift'."""
+    datasets = {}
 
     for filepath in filepaths:
         expanded_path = os.path.expanduser(filepath)
-        full_path = expanded_path if os.path.dirname(expanded_path) else os.path.join(default_folder_path, expanded_path)
-            
+        full_path = expanded_path if os.path.dirname(expanded_path) else os.path.join(DATA_FOLDER, expanded_path)
+
         if not os.path.exists(full_path):
             print(f"Warning: {full_path} not found! Skipping...")
             continue
-            
+
         module = torch.jit.load(full_path)
-        data = {name: param for name, param in module.named_parameters(recurse=False)}
-        data.update({name: buffer for name, buffer in module.named_buffers(recurse=False)})
-        
-        try:
-            cur_state_tensor = data["cur_state"].clone()
-            ref_state_tensor = data["ref_state"].clone()
-            low_t_tensor = data["low_thrust_flag"]
-            high_t_tensor = data["high_thrust_flag"]
-            high_r_tensor = data.get("body_rates_flag", data.get("nody_rates_flag"))
-            comput_time_tensor = data["comput_time"]
-            b_rates_out_tensor = data.get("b_rates_out", data.get("body_rates_out"))
-            thrust_out_tensor = data["thrust_out"]
-        except KeyError as e:
-            print(f"\n[!] Error loading '{full_path}'. Available keys: {list(data.keys())}")
-            raise e
+        logged = {name: param for name, param in module.named_parameters(recurse=False)}
+        logged.update({name: buffer for name, buffer in module.named_buffers(recurse=False)})
+
+        tensors = {}
+        for key, aliases in LOG_KEYS.items():
+            name = next((alias for alias in aliases if alias in logged), None)
+            if name is None:
+                raise KeyError(f"\n[!] '{full_path}' has no {' / '.join(aliases)}. Available keys: {list(logged.keys())}")
+            tensors[key] = logged[name]
+        for key, aliases in OPTIONAL_LOG_KEYS.items():
+            name = next((alias for alias in aliases if alias in logged), None)
+            if name is not None:
+                tensors[key] = logged[name]
 
         ds_config = config_dict.get(filepath, {})
-        shift_vals = ds_config.get("shift", [0.0, 0.0, 0.0])
         cut_steps = ds_config.get("cut", 0)
-
         if cut_steps > 0:
-            cur_state_tensor = cur_state_tensor[cut_steps:]
-            ref_state_tensor = ref_state_tensor[cut_steps:]
-            low_t_tensor = low_t_tensor[cut_steps:]
-            high_t_tensor = high_t_tensor[cut_steps:]
-            high_r_tensor = high_r_tensor[cut_steps:]
-            comput_time_tensor = comput_time_tensor[cut_steps:]
-            b_rates_out_tensor = b_rates_out_tensor[cut_steps:]
-            thrust_out_tensor = thrust_out_tensor[cut_steps:]
+            tensors = {key: tensor[cut_steps:] for key, tensor in tensors.items()}
 
+        # cloned because the shift below is applied in place
+        tensors['cur_state'] = tensors['cur_state'].clone()
+        tensors['ref_state'] = tensors['ref_state'].clone()
+
+        shift_vals = ds_config.get("shift", [0.0, 0.0, 0.0])
         if any(v != 0.0 for v in shift_vals):
-            shift_tensor = torch.tensor(shift_vals, device=cur_state_tensor.device, dtype=cur_state_tensor.dtype)
-            cur_state_tensor[:, IDX.POS] += shift_tensor
-            ref_state_tensor[:, IDX.POS] += shift_tensor
+            cur = tensors['cur_state']
+            shift_tensor = torch.tensor(shift_vals, device=cur.device, dtype=cur.dtype)
+            tensors['cur_state'][:, IDX.POS] += shift_tensor
+            tensors['ref_state'][:, IDX.POS] += shift_tensor
 
-        N = cur_state_tensor.shape[0]
-        file_trajectory = [CompStruct(
-            cur_state_tensor[i], ref_state_tensor[i],
-            low_t_tensor[i], high_t_tensor[i], high_r_tensor[i],
-            comput_time_tensor[i], b_rates_out_tensor[i], thrust_out_tensor[i]
-        ) for i in range(N)]
-            
-        all_datasets[filepath] = file_trajectory
+        datasets[filepath] = tensors
 
-    if not all_datasets: raise FileNotFoundError("No valid dataset files found!")
-    return all_datasets
+    if not datasets: raise FileNotFoundError("No valid dataset files found!")
+    return datasets
+
+def load_reference_csv(path):
+    """Positions and velocities of the flown trajectory, one row per CSV_DT (csv_tracker column layout)."""
+    full_path = os.path.expanduser(path)
+    if not os.path.exists(full_path):
+        raise FileNotFoundError(f"Reference trajectory {full_path} not found - set REFERENCE_CSV to the CSV the runs flew")
+    rows = np.loadtxt(full_path, delimiter=",", usecols=range(6))
+    return rows[:, 0:3], rows[:, 3:6]
 
 def get_core_name(filepath):
     # Try to load custom legend name from configuration
@@ -114,108 +256,20 @@ def get_core_name(filepath):
     return os.path.basename(filepath)
 
 # ==============================================================================
-# CONFIGURATION
+# MATH HELPERS
 # ==============================================================================
-QUAT_FORMAT = 'xyzw'
+def window_span(mode):
+    """The window on the trajectory clock [s]; 0 is the moment the reference leaves its start."""
+    if mode == "moving":
+        return 0.0, T_END
+    return -HOVER_PAD_START_S, T_END + HOVER_PAD_END_S
 
-MAX_ERROR_THRESHOLD = 1.0
-
-ARROW_INTERVAL_3D = 40  
-ARROW_INTERVAL_2D = 80  
-ARROW_SIZE_3D = 0.2
-ARROW_SCALE_2D = 50     
-
-HOVER_THRESHOLD = 0.0005
-HOVER_MAX_GAP = 1000           
-HOVER_FORCE_START_STEPS = 1
-HOVER_PAD_STEPS_START = 200
-HOVER_PAD_STEPS_END = 250
-
-COMP_MEDIAN_WINDOW = 55 # Computation time median window
-SMOOTH_ERROR = True
-ERROR_MEDIAN_WINDOW = 11
-SMOOTH_THRUST = True
-THRUST_MEDIAN_WINDOW = 3
-SMOOTH_BRATES = True
-BRATES_MEDIAN_WINDOW = 3
-
-MARKER_SIZE_3D = 4      
-MARKER_SIZE_2D = 30     
-
-COLORS_2D = ['red', 'green', 'orange', 'purple']
-COLOR_LOW_T = 'cyan'
-COLOR_HIGH_T = 'red'
-COLOR_HIGH_R = 'orange'
-
-DATASET_CONFIG = {
-    "~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_rtk_2g.pt":  
-    {
-        "shift": [0.0, 0.0, 0.0],
-        "cut": 10,
-        "rotate_z_deg": 0.0,
-        "legend_name": "simple state NN"
-    },
-    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_rtk_2g_fail_1.pt":  
-    {
-        "shift": [0.0, 0.0, 0.0],
-        "cut": 10,
-        "rotate_z_deg": 0.0,
-        "legend_name": "NMPC, first flight"
-    },
-    "~/python_wsc/nn_project/helpers/compRealFlight_2_NMPCRealFlight_rtk_2g_fail_2.pt":  
-    {
-        "shift": [0.0, 0.0, 0.0],
-        "cut": 10,
-        "rotate_z_deg": 0.0,
-        "legend_name": "NMPC, second flight"
-    }
-    
-    #"~/python_wsc/nn_project/helpers/compRealFlight_2_simpRealFlight_soft_3g.pt": 
-    #{
-    #    "shift": [0.0, 0.0, 0.0],
-    #    "cut": 0,
-    #    "rotate_z_deg": 0.0,
-    #    "legend_name": "simple state NN"
-    #}
-    #"compGazebo_2_nmpc_4g.pt": 
-    #{
-    #    "shift": [0.0, 0.0, 0.0], 
-    #    "cut": 1600,
-    #    "rotate_z_deg": 0.0,
-    #    "legend_name": "Gazebo 4G"
-    #}
-}
-
-file_list = list(DATASET_CONFIG.keys())
-
-# ==============================================================================
-# DATA EXTRACTION & MATH HELPERS
-# ==============================================================================
-def calculate_moving_mask(x_ref, y_ref, z_ref, threshold, window=5, max_gap=HOVER_MAX_GAP, force_start=HOVER_FORCE_START_STEPS):
-    u, v, w = np.gradient(x_ref), np.gradient(y_ref), np.gradient(z_ref)
-    speed = np.sqrt(u**2 + v**2 + w**2)
-    smoothed_speed = np.convolve(speed, np.ones(window)/window, mode='same')
-    moving = smoothed_speed >= threshold
-    moving[:force_start] = False
-    
-    is_hovering = ~moving
-    gap_start = -1
-    for i in range(len(is_hovering)):
-        if not is_hovering[i]:  
-            if gap_start == -1: gap_start = i
-        else:  
-            if gap_start != -1:
-                if (i - gap_start) <= max_gap: is_hovering[gap_start:i] = True 
-                gap_start = -1
-    return ~is_hovering
-
-def get_padded_mask(moving_mask, pad_start=HOVER_PAD_STEPS_START, pad_end=HOVER_PAD_STEPS_END):
-    padded_mask = np.zeros_like(moving_mask, dtype=bool)
-    moving_indices = np.where(moving_mask)[0]
-    if len(moving_indices) > 0:
-        first, last = moving_indices[0], moving_indices[-1]
-        padded_mask[max(0, first - pad_start):min(len(moving_mask), last + pad_end)] = True
-    return padded_mask
+def get_window_bounds(t, mode=STATS_WINDOW):
+    """Sample range [start, end) of the window, picked by time so every run covers the same span."""
+    if mode == "full":
+        return 0, len(t)
+    lo, hi = window_span(mode)
+    return int(np.searchsorted(t, lo, side='left')), int(np.searchsorted(t, hi, side='right'))
 
 def format_ranges(indices):
     if len(indices) == 0: return "none"
@@ -235,312 +289,369 @@ def rotate_2d(x_arr, y_arr, pivot_x, pivot_y, angle_deg):
     x_shifted, y_shifted = x_arr - pivot_x, y_arr - pivot_y
     return x_shifted * c - y_shifted * s + pivot_x, x_shifted * s + y_shifted * c + pivot_y
 
-def match_trajectories_kdtree(source_pts, target_pts):
-    tree = cKDTree(source_pts)
-    _, indices = tree.query(target_pts)
-    fractional_idx = np.zeros(len(target_pts))
-    
-    for i, idx_source in enumerate(indices):
-        pt_target = target_pts[i]
-        best_dist = float('inf')
-        best_frac = float(idx_source)
-        
-        if idx_source < len(source_pts) - 1:
-            p1, p2 = source_pts[idx_source], source_pts[idx_source + 1]
-            v, w = p2 - p1, pt_target - p1
-            c1, c2 = np.dot(w, v), np.dot(v, v)
-            t = 0.0 if c1 <= 0 else (1.0 if c2 <= c1 else c1 / c2)
-            dist = np.linalg.norm(pt_target - (p1 + t * v))
-            if dist < best_dist:
-                best_dist, best_frac = dist, idx_source + t
-                
-        if idx_source > 0:
-            p1, p2 = source_pts[idx_source - 1], source_pts[idx_source]
-            v, w = p2 - p1, pt_target - p1
-            c1, c2 = np.dot(w, v), np.dot(v, v)
-            t = 0.0 if c1 <= 0 else (1.0 if c2 <= c1 else c1 / c2)
-            dist = np.linalg.norm(pt_target - (p1 + t * v))
-            if dist < best_dist:
-                best_dist, best_frac = dist, (idx_source - 1) + t
-                
-        fractional_idx[i] = best_frac
-    return fractional_idx
+def closest_on_polyline(point, path_pts, lo, hi):
+    """Closest point to `point` on the polyline through path_pts[lo..hi] -> (fractional row, distance, that point)."""
+    lo = min(lo, len(path_pts) - 2)
+    hi = max(hi, lo + 1)
+    p1 = path_pts[lo:hi]
+    seg = path_pts[lo + 1:hi + 1] - p1
+    rel = point - p1
+    t = np.clip(np.einsum('ij,ij->i', rel, seg) / np.maximum(np.einsum('ij,ij->i', seg, seg), 1e-18), 0.0, 1.0)
+    dist = np.linalg.norm(rel - t[:, None] * seg, axis=1)
+    j = int(np.argmin(dist))
+    return lo + j + t[j], float(dist[j]), p1[j] + t[j] * seg[j]
 
-def get_quat_for_scipy(q_tensor, fmt=QUAT_FORMAT):
-    q = q_tensor.cpu().numpy()
+def follow_reference(ref_pos, ref_vel, csv_pos, csv_vel, rows_per_step=4, max_reach_s=5.0):
+    """The fractional CSV row every logged ref_state sits on; NaN where it is not on the trajectory.
+
+    Walked in log order and only searched just ahead of the previous match, so where the
+    trajectory crosses or comes back to itself a sample cannot snap onto the other pass.
+    """
+    frac = np.full(len(ref_pos), np.nan)
+    last = len(csv_pos) - 1
+    last_row, last_k = 0.0, -1
+    for k in range(len(ref_pos)):
+        reach = min(int(max_reach_s / CSV_DT), rows_per_step * (k - last_k))
+        lo, hi = max(0, int(last_row) - 1), min(last, int(last_row) + 2 + reach)
+        row, dist, _ = closest_on_polyline(ref_pos[k], csv_pos, lo, hi)
+        j = min(int(row), last - 1)
+        vel = csv_vel[j] + (row - j) * (csv_vel[j + 1] - csv_vel[j])
+        if dist < CLOCK_MATCH_TOL and np.linalg.norm(ref_vel[k] - vel) < CLOCK_VEL_TOL:
+            frac[k], last_row, last_k = row, row, k
+    return frac
+
+def trajectory_clock(ref_pos, ref_vel, csv_pos, csv_vel, timestamp=None):
+    """Time [s] of every logged sample on the trajectory's own clock, 0 when the reference leaves its start.
+
+    Read off the CSV row the logged reference was at, which needs no assumption about the
+    control rate, and is the same clock for every run. A log with its own timestamps keeps
+    them; only their zero is moved onto the trajectory start.
+    """
+    frac = follow_reference(ref_pos, ref_vel, csv_pos, csv_vel)
+    csv_speed = np.linalg.norm(csv_vel, axis=1)
+    trusted = ~np.isnan(frac)
+    trusted[trusted] = np.interp(frac[trusted], np.arange(len(csv_pos)), csv_speed) >= CLOCK_MIN_SPEED
+    k = np.flatnonzero(trusted)
+    if len(k) < 2:
+        raise ValueError("the logged ref_state never follows the reference CSV - wrong REFERENCE_CSV or 'shift'?")
+    tau = np.maximum.accumulate(frac[k]) * CSV_DT
+
+    if timestamp is not None:
+        return timestamp - np.median(timestamp[k] - tau)
+
+    # The controller resamples the tracker's horizon at its own ros::Time::now() every step, so
+    # tau is exact wherever the reference moves; samples it could not place are bridged linearly.
+    steps = np.arange(len(ref_pos))
+    t = np.interp(steps, k, tau)
+    a, b = k[0], k[-1]
+
+    # the hover before and after the trajectory has no clock: carry on at the rate next to it
+    n_edge = max(2, min(CLOCK_EDGE_STEPS, b - a + 1))
+    dt_start = (t[a + n_edge - 1] - t[a]) / (n_edge - 1)
+    dt_end = (t[b] - t[b - n_edge + 1]) / (n_edge - 1)
+    t[:a] = t[a] - (a - steps[:a]) * dt_start
+    t[b + 1:] = t[b] + (steps[b + 1:] - b) * dt_end
+    return t
+
+def distance_to_path(points, t, path_pts, span_s=PATH_SEARCH_SPAN_S):
+    """Distance from every sample to the reference path, and the offset vector from the path to it.
+
+    Starts at the CSV row the reference was at for that sample and slides along the path,
+    whichever way gets closer, until the distance stops shrinking. Being early or late costs
+    nothing, but the match cannot jump across to a separate pass of the trajectory (a hairpin
+    leg, a crossing) the way a plain nearest-point search does.
+    """
+    last = len(path_pts) - 1
+    span = int(span_s / CSV_DT)
+    rows = np.clip(np.rint(t / CSV_DT), 0, last).astype(int)
+    dist, offset = np.empty(len(points)), np.empty_like(points)
+
+    for k, (point, row) in enumerate(zip(points, rows)):
+        lo, hi = max(0, row - span), min(last, row + span)
+        d = np.linalg.norm(path_pts[lo:hi + 1] - point, axis=1)
+        i = row - lo
+        # first local minimum reached going forward / backward from the reference row
+        fwd = i + int(np.argmax(np.append(np.diff(d[i:]) >= 0, True)))
+        bwd = i - int(np.argmax(np.append(np.diff(d[:i + 1])[::-1] <= 0, True)))
+        best = lo + (fwd if d[fwd] <= d[bwd] else bwd)
+        _, dist[k], foot = closest_on_polyline(point, path_pts, max(0, best - 1), min(last, best + 1))
+        offset[k] = point - foot
+    return dist, offset
+
+def index_at(t_query, t):
+    """Fractional sample index of each t_query on the timeline t; NaN outside it."""
+    return np.interp(t_query, t, np.arange(len(t)), left=np.nan, right=np.nan)
+
+def time_weights(t):
+    """How long each sample stands for; sum(w * y) is the trapezoid integral of y over t."""
+    w = np.zeros(len(t))
+    if len(t) > 1:
+        dt = np.diff(t)
+        w[:-1] += dt / 2
+        w[1:] += dt / 2
+    return w
+
+def weighted_percentile(a, w, q):
+    order = np.argsort(a)
+    a, cw = a[order], np.cumsum(w[order]) - w[order] / 2
+    return float(np.interp(q / 100.0, cw / cw[-1] if cw[-1] > 0 else cw, a))
+
+def weighted_mean(a, w):
+    """Time-weighted mean, NaN samples skipped."""
+    a = np.asarray(a, dtype=float)
+    ok = ~np.isnan(a)
+    return float(np.average(a[ok], weights=w[ok])) if np.any(ok) and w[ok].sum() > 0 else float('nan')
+
+def interp_series(frac_idx, values):
+    """Resample values at fractional indices; NaN outside the source range. Handles (N,) and (N, k)."""
+    src_idx = np.arange(len(values))
+    if values.ndim == 1:
+        return np.interp(frac_idx, src_idx, values, left=np.nan, right=np.nan)
+    return np.column_stack([np.interp(frac_idx, src_idx, values[:, j], left=np.nan, right=np.nan)
+                            for j in range(values.shape[1])])
+
+def wrap_angle(a):
+    """Into [-pi, pi)."""
+    return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
+
+def unwrap_nan(a):
+    """np.unwrap down the columns, skipping NaN samples (np.unwrap would turn everything after one into NaN)."""
+    out = np.full_like(a, np.nan)
+    for j in range(a.shape[1]):
+        ok = ~np.isnan(a[:, j])
+        out[ok, j] = np.unwrap(a[ok, j])
+    return out
+
+def to_rotations(q_log, fmt=QUAT_FORMAT):
+    """The logged (N, 4) quaternions as one scipy Rotation, and which of them are usable.
+
+    A few logged reference quaternions are not unit norm, e.g. [0.707, 0, 0, 0]: what Eigen makes
+    of the tracker's degenerate attitude for the first CSV row (zero velocity, so no heading).
+    scipy would silently normalise them into a bogus attitude, so they are flagged instead.
+    """
+    q = np.asarray(q_log, dtype=float)
     if fmt.lower() == 'wxyz':
-        return np.array([q[1], q[2], q[3], q[0]])
-    return q
+        q = q[:, [1, 2, 3, 0]]
+    ok = np.abs(np.linalg.norm(q, axis=1) - 1.0) <= 1e-3
+    q = q.copy()
+    q[~ok] = [0.0, 0.0, 0.0, 1.0]
+    return R.from_quat(q), ok
 
-def get_euler_from_quat(q_tensor):
-    q_np = get_quat_for_scipy(q_tensor)
-    try:
-        r = R.from_quat(q_np)
-        # ZYX gives Yaw, Pitch, Roll. We return Roll, Pitch, Yaw
-        yaw, pitch, roll = r.as_euler('ZYX', degrees=False)
-        return roll, pitch, yaw
-    except Exception:
-        return 0.0, 0.0, 0.0
+def euler_rpy(rot, ok):
+    """Roll, pitch, yaw [rad] (yaw-pitch-roll, i.e. intrinsic Z-Y-X); NaN where the quaternion was unusable."""
+    rpy = rot.as_euler('ZYX')[:, ::-1].copy()
+    rpy[~ok] = np.nan
+    return rpy
 
-def compute_attitude_components(q_cur_tensor, q_ref_tensor):
-    q_cur_np = get_quat_for_scipy(q_cur_tensor)
-    q_ref_np = get_quat_for_scipy(q_ref_tensor)
-    try:
-        r_cur, r_ref = R.from_quat(q_cur_np), R.from_quat(q_ref_np)
-        
-        # Tilt Error (angle between Z axes)
-        z_cur, z_ref = r_cur.apply([0, 0, 1]), r_ref.apply([0, 0, 1])
-        tilt_dot = np.clip(np.dot(z_cur, z_ref), -1.0, 1.0)
-        tilt_error = math.acos(tilt_dot)
-        
-        # Heading Error (Yaw difference)
-        yaw_cur, yaw_ref = r_cur.as_euler('zyx')[0], r_ref.as_euler('zyx')[0]
-        heading_error = abs((yaw_cur - yaw_ref + math.pi) % (2 * math.pi) - math.pi)
-        
-        # Total Error
-        dot = torch.clamp(torch.abs(torch.sum(q_cur_tensor * q_ref_tensor)), max=1.0).item()
-        total_error = 2.0 * math.acos(dot)
-        
-        return total_error, heading_error, tilt_error
-    except Exception:
-        return 0.0, 0.0, 0.0
+def attitude_errors(rot_cur, rot_ref, yaw_cur, yaw_ref, ok):
+    """Total, heading and tilt error [rad] between the actual and the reference attitude.
+
+    total    full rotation angle between the two attitudes
+    heading  yaw difference, the same yaw as the Euler plot (azimuth of the projected body x axis)
+    tilt     angle between the body z axes (thrust directions); heading plays no part in it
+    """
+    total = (rot_ref.inv() * rot_cur).magnitude()
+    z_cur, z_ref = rot_cur.apply([0, 0, 1]), rot_ref.apply([0, 0, 1])
+    tilt = np.arctan2(np.linalg.norm(np.cross(z_cur, z_ref), axis=1), np.sum(z_cur * z_ref, axis=1))
+    heading = np.abs(wrap_angle(yaw_cur - yaw_ref))
+    total[~ok], tilt[~ok], heading[~ok] = np.nan, np.nan, np.nan
+    return total, heading, tilt
+
+def moving_median(data, window):
+    if window % 2 == 0: window += 1
+    pad, n, result = window // 2, len(data), np.zeros_like(data)
+    for i in range(n):
+        chunk = data[max(0, i - pad):min(n, i + pad + 1)]
+        # nanmedian: dropped samples (invalid ref quaternions) must not punch holes in the curve
+        result[i] = np.nanmedian(chunk) if np.any(~np.isnan(chunk)) else np.nan
+    return result
+
+def smooth(values, window):
+    """Median filter, column-wise for 2-D input. window=None leaves the data untouched."""
+    if window is None: return values
+    if values.ndim == 1: return moving_median(values, window)
+    return np.column_stack([moving_median(values[:, j], window) for j in range(values.shape[1])])
+
+def nan_safe_auc(y, x):
+    finite = ~np.isnan(y)
+    if np.count_nonzero(finite) < 2: return float('nan')
+    return np.trapezoid(y[finite], x=x[finite])
+
+def get_robust_ylim(data_list, pct=99.5, margin=0.25):
+    all_data = np.concatenate([d[~np.isnan(d)] for d in data_list if len(d[~np.isnan(d)]) > 0])
+    if len(all_data) == 0: return None
+    max_normal = max(1e-4, np.percentile(np.abs(all_data), pct))
+    return -max_normal * (1.0 + margin), max_normal * (1.0 + margin)
 
 # ==============================================================================
-# EXTRACT MASTER
+# PER-RUN EXTRACTION
 # ==============================================================================
-datasets = load_and_prep_multiple_datasets(file_list, DATASET_CONFIG)
-print("Datasets loaded...")
+def extract_run(name, tensors):
+    """Everything derived from one logged run, on its own timeline.
 
-filenames = list(datasets.keys())
-master_name = filenames[0]
-master_trajectory = datasets[master_name]
-master_core = get_core_name(master_name)
+    Errors are taken against the ref_state that this controller actually tracked,
+    in the raw frame: 'shift' cancels in the difference and the optional yaw
+    rotation below only spins x/y, which preserves the error norms. The time of
+    each sample and the path error come from the reference CSV, shifted the same way.
+    """
+    cur, ref = tensors['cur_state'], tensors['ref_state']
 
-m_x_cur, m_y_cur, m_z_cur, m_x_ref, m_y_ref, m_z_ref = [], [], [], [], [], []
-m_lt, m_ht, m_hr, m_comp_time, m_b_rates, m_thrust = [], [], [], [], [], []
+    cur_pos, ref_pos = cur[:, IDX.POS].cpu().numpy(), ref[:, IDX.POS].cpu().numpy()
+    pos_err_vec = cur_pos - ref_pos
 
-# Additional Tracking Lists
-m_vel_err, m_ome_err, m_att_err, m_head_err, m_tilt_err = [], [], [], [], []
-m_ref_euler, m_cur_euler = [], []
+    csv_pos = REF_CSV_POS + np.asarray(DATASET_CONFIG[name].get("shift", [0.0, 0.0, 0.0]))
+    timestamp = tensors['timestamp'].cpu().numpy() if 'timestamp' in tensors else None
+    t = trajectory_clock(ref_pos, ref[:, IDX.VEL].cpu().numpy(), csv_pos, REF_CSV_VEL, timestamp)
+    path_dist, path_off = distance_to_path(cur_pos, t, csv_pos)
 
-for step in master_trajectory:
-    c_pos, r_pos = step.cur_state.pos, step.ref_state.pos
-    m_x_cur.append(c_pos[0].item()); m_y_cur.append(c_pos[1].item()); m_z_cur.append(c_pos[2].item())
-    m_x_ref.append(r_pos[0].item()); m_y_ref.append(r_pos[1].item()); m_z_ref.append(r_pos[2].item())
-    m_lt.append(step.low_t); m_ht.append(step.high_t); m_hr.append(step.high_r)
-    m_comp_time.append(step.comput_time)
-    m_b_rates.append(step.b_rates_out)
-    m_thrust.append(step.thrust_out)
+    vel_err = torch.norm(cur[:, IDX.VEL] - ref[:, IDX.VEL], dim=1).cpu().numpy()
+    ome_err = torch.norm(cur[:, IDX.OME] - ref[:, IDX.OME], dim=1).cpu().numpy()
 
-    # Compute Errors
-    m_vel_err.append(torch.norm(step.cur_state.vel - step.ref_state.vel).item())
-    m_ome_err.append(torch.norm(step.cur_state.ome - step.ref_state.ome).item())
-    tot_err, head_err, tilt_err = compute_attitude_components(step.cur_state.att, step.ref_state.att)
-    m_att_err.append(tot_err); m_head_err.append(head_err); m_tilt_err.append(tilt_err)
+    rot_cur, ok_cur = to_rotations(cur[:, IDX.ATT].cpu().numpy())
+    rot_ref, ok_ref = to_rotations(ref[:, IDX.ATT].cpu().numpy())
+    cur_euler, ref_euler = euler_rpy(rot_cur, ok_cur), euler_rpy(rot_ref, ok_ref)
+    att = np.column_stack(attitude_errors(rot_cur, rot_ref, cur_euler[:, 2], ref_euler[:, 2], ok_cur & ok_ref))
 
-    # Extract raw Euler angles for debugging flips
-    m_ref_euler.append(get_euler_from_quat(step.ref_state.att))
-    m_cur_euler.append(get_euler_from_quat(step.cur_state.att))
+    lt = tensors['lt'].cpu().numpy().astype(bool)
+    ht = tensors['ht'].cpu().numpy().astype(bool)
+    hr = tensors['hr'].cpu().numpy().astype(bool)
+    thrust = tensors['thrust'].cpu().numpy()
+    b_rates = tensors['b_rates'].cpu().numpy()
 
-m_x_arr, m_y_arr, m_z_arr = np.array(m_x_cur), np.array(m_y_cur), np.array(m_z_cur)
-m_x_ref_arr, m_y_ref_arr, m_z_ref_arr = np.array(m_x_ref), np.array(m_y_ref), np.array(m_z_ref)
-m_comp_time, m_b_rates, m_thrust = np.array(m_comp_time), np.array(m_b_rates), np.array(m_thrust)
-m_vel_err, m_ome_err = np.array(m_vel_err), np.array(m_ome_err)
-m_att_err, m_head_err, m_tilt_err = np.array(m_att_err), np.array(m_head_err), np.array(m_tilt_err)
+    x, y, z = cur_pos[:, 0], cur_pos[:, 1], cur_pos[:, 2]
+    ref_x, ref_y, ref_z = ref_pos[:, 0], ref_pos[:, 1], ref_pos[:, 2]
 
-m_ref_euler = np.array(m_ref_euler)
-m_cur_euler = np.array(m_cur_euler)
+    lo, hi = window_span("moving")
+    moving = (t >= lo) & (t <= hi)
+    lo, hi = window_span("padded")
+    moving_padded = (t >= lo) & (t <= hi)
 
-m_moving = calculate_moving_mask(m_x_ref_arr, m_y_ref_arr, m_z_ref_arr, HOVER_THRESHOLD)
-m_moving_padded = get_padded_mask(m_moving)
+    rot_deg = DATASET_CONFIG[name].get("rotate_z_deg", 0.0)
+    if rot_deg != 0.0 and np.any(moving_padded):
+        pivot_idx = np.where(moving_padded)[0][0]
+        p_x, p_y = x[pivot_idx], y[pivot_idx]
+        x, y = rotate_2d(x, y, p_x, p_y, rot_deg)
+        ref_x, ref_y = rotate_2d(ref_x, ref_y, p_x, p_y, rot_deg)
 
-m_rot_deg = DATASET_CONFIG[master_name].get("rotate_z_deg", 0.0)
-if m_rot_deg != 0.0 and np.any(m_moving_padded):
-    pivot_idx = np.where(m_moving_padded)[0][0]
-    p_x, p_y = m_x_arr[pivot_idx], m_y_arr[pivot_idx]
-    m_x_arr, m_y_arr = rotate_2d(m_x_arr, m_y_arr, p_x, p_y, m_rot_deg)
-    m_x_ref_arr, m_y_ref_arr = rotate_2d(m_x_ref_arr, m_y_ref_arr, p_x, p_y, m_rot_deg)
+    # unit heading vectors for the trajectory arrows
+    u, v, w = np.gradient(x), np.gradient(y), np.gradient(z)
+    norm = np.sqrt(u**2 + v**2 + w**2) + 1e-8
 
-m_ref_pts = np.column_stack((m_x_ref_arr, m_y_ref_arr, m_z_ref_arr))
-m_cur_pts = np.column_stack((m_x_arr, m_y_arr, m_z_arr))
-master_error = list(np.sqrt((m_x_arr - m_x_ref_arr)**2 + (m_y_arr - m_y_ref_arr)**2 + (m_z_arr - m_z_ref_arr)**2))
+    return {
+        'name': name, 'core': get_core_name(name),
+        'x': x, 'y': y, 'z': z,
+        'ref_x': ref_x, 'ref_y': ref_y, 'ref_z': ref_z,
+        'cur_pts': np.column_stack((x, y, z)),
+        'ref_pts': np.column_stack((ref_x, ref_y, ref_z)),
+        'u': u / norm, 'v': v / norm, 'w': w / norm,
+        't': t, 'clock': "log timestamps" if timestamp is not None else "reference CSV",
+        'moving': moving, 'moving_padded': moving_padded,
 
-m_lt_idx = np.where(np.array(m_lt, dtype=bool))[0]
-m_ht_idx = np.where(np.array(m_ht, dtype=bool))[0]
-m_hr_idx = np.where(np.array(m_hr, dtype=bool))[0]
-m_thrust_diff = np.gradient(m_thrust)
-m_b_rates_diff = np.gradient(m_b_rates, axis=0)
+        'pos_err_vec': pos_err_vec,
+        'err_to_ref': np.linalg.norm(pos_err_vec, axis=1),
+        'path_dist': path_dist, 'path_off': path_off,
+        'vel_err': vel_err, 'ome_err': ome_err,
+        'att_err': att[:, 0], 'head_err': att[:, 1], 'tilt_err': att[:, 2],
+        # continuous (unwrapped) so they resample cleanly onto another timeline; wrapped again for display
+        'cur_euler': unwrap_nan(cur_euler), 'ref_euler': unwrap_nan(ref_euler),
+        'ref_vel_vec': ref[:, IDX.VEL].cpu().numpy(),
+        'ref_ome_mag': torch.norm(ref[:, IDX.OME], dim=1).cpu().numpy(),
 
-m_u, m_v, m_w = np.gradient(m_x_arr), np.gradient(m_y_arr), np.gradient(m_z_arr)
-m_norm = np.sqrt(m_u**2 + m_v**2 + m_w**2) + 1e-8 
-m_u, m_v, m_w = m_u/m_norm, m_v/m_norm, m_w/m_norm
-
-# ==========================================================
-# EXTRACT & MATCH APPROXIMATIONS
-# ==========================================================
-approx_data = {}
-for name in filenames[1:]:
-    traj = datasets[name]
-    a_x, a_y, a_z, a_r_x, a_r_y, a_r_z = [], [], [], [], [], [] 
-    a_lt, a_ht, a_hr, a_comp_time, a_b_rates, a_thrust = [], [], [], [], [], []
-    a_vel_err, a_ome_err, a_att_err, a_head_err, a_tilt_err = [], [], [], [], []
-    a_cur_euler = []
-    
-    for step in traj:
-        c_pos, r_pos = step.cur_state.pos, step.ref_state.pos
-        a_x.append(c_pos[0].item()); a_y.append(c_pos[1].item()); a_z.append(c_pos[2].item())
-        a_r_x.append(r_pos[0].item()); a_r_y.append(r_pos[1].item()); a_r_z.append(r_pos[2].item())
-        a_lt.append(step.low_t); a_ht.append(step.high_t); a_hr.append(step.high_r)
-        a_comp_time.append(step.comput_time)
-        a_b_rates.append(step.b_rates_out)
-        a_thrust.append(step.thrust_out)
-
-        # Compute Errors
-        a_vel_err.append(torch.norm(step.cur_state.vel - step.ref_state.vel).item())
-        a_ome_err.append(torch.norm(step.cur_state.ome - step.ref_state.ome).item())
-        tot_err, head_err, tilt_err = compute_attitude_components(step.cur_state.att, step.ref_state.att)
-        a_att_err.append(tot_err); a_head_err.append(head_err); a_tilt_err.append(tilt_err)
-
-        a_cur_euler.append(get_euler_from_quat(step.cur_state.att))
-        
-    a_x_arr, a_y_arr, a_z_arr = np.array(a_x), np.array(a_y), np.array(a_z)
-    a_r_x_arr, a_r_y_arr, a_r_z_arr = np.array(a_r_x), np.array(a_r_y), np.array(a_r_z)
-    a_comp_time, a_b_rates, a_thrust = np.array(a_comp_time), np.array(a_b_rates), np.array(a_thrust)
-    a_vel_err, a_ome_err = np.array(a_vel_err), np.array(a_ome_err)
-    a_att_err, a_head_err, a_tilt_err = np.array(a_att_err), np.array(a_head_err), np.array(a_tilt_err)
-    a_cur_euler = np.array(a_cur_euler)
-    
-    a_moving = calculate_moving_mask(a_r_x_arr, a_r_y_arr, a_r_z_arr, HOVER_THRESHOLD)
-    a_moving_padded = get_padded_mask(a_moving)
-    
-    a_rot_deg = DATASET_CONFIG[name].get("rotate_z_deg", 0.0)
-    if a_rot_deg != 0.0 and np.any(a_moving_padded):
-        pivot_idx = np.where(a_moving_padded)[0][0]
-        p_x, p_y = a_x_arr[pivot_idx], a_y_arr[pivot_idx]
-        a_x_arr, a_y_arr = rotate_2d(a_x_arr, a_y_arr, p_x, p_y, a_rot_deg)
-        a_r_x_arr, a_r_y_arr = rotate_2d(a_r_x_arr, a_r_y_arr, p_x, p_y, a_rot_deg)
-
-    a_r_pts = np.column_stack((a_r_x_arr, a_r_y_arr, a_r_z_arr))
-    a_c_pts = np.column_stack((a_x_arr, a_y_arr, a_z_arr))
-    
-    fractional_m_idx = match_trajectories_kdtree(m_ref_pts, a_r_pts)
-    valid_m = ~np.isnan(fractional_m_idx)
-    mx_interp, my_interp, mz_interp = np.full(len(a_r_pts), np.nan), np.full(len(a_r_pts), np.nan), np.full(len(a_r_pts), np.nan)
-    
-    if np.any(valid_m):
-        m_idx_arr = np.arange(len(m_cur_pts))
-        mx_interp[valid_m] = np.interp(fractional_m_idx[valid_m], m_idx_arr, m_cur_pts[:, 0])
-        my_interp[valid_m] = np.interp(fractional_m_idx[valid_m], m_idx_arr, m_cur_pts[:, 1])
-        mz_interp[valid_m] = np.interp(fractional_m_idx[valid_m], m_idx_arr, m_cur_pts[:, 2])
-
-    a_error_to_master = np.sqrt((a_c_pts[:,0] - mx_interp)**2 + (a_c_pts[:,1] - my_interp)**2 + (a_c_pts[:,2] - mz_interp)**2)
-    a_error_to_ref = np.sqrt((a_c_pts[:,0] - a_r_pts[:,0])**2 + (a_c_pts[:,1] - a_r_pts[:,1])**2 + (a_c_pts[:,2] - a_r_pts[:,2])**2)
-    
-    a_thrust_diff = np.gradient(a_thrust)
-    a_b_rates_diff = np.gradient(a_b_rates, axis=0)
-    
-    a_u, a_v, a_w = np.gradient(a_x_arr), np.gradient(a_y_arr), np.gradient(a_z_arr)
-    a_norm = np.sqrt(a_u**2 + a_v**2 + a_w**2) + 1e-8
-    a_u, a_v, a_w = a_u/a_norm, a_v/a_norm, a_w/a_norm
-        
-    approx_data[name] = {
-        'x': a_x_arr, 'y': a_y_arr, 'z': a_z_arr, 
-        'error_to_master': a_error_to_master, 'error_to_ref': a_error_to_ref,
-        'vel_err': a_vel_err, 'ome_err': a_ome_err, 
-        'att_err': a_att_err, 'head_err': a_head_err, 'tilt_err': a_tilt_err,
-        'cur_euler': a_cur_euler,
-        'u': a_u, 'v': a_v, 'w': a_w, 'moving': a_moving,
-        'lt_idx': np.where(np.array(a_lt, dtype=bool))[0],
-        'ht_idx': np.where(np.array(a_ht, dtype=bool))[0],
-        'hr_idx': np.where(np.array(a_hr, dtype=bool))[0],
-        'comp_time': a_comp_time, 'thrust_diff': a_thrust_diff, 'b_rates_diff': a_b_rates_diff,
-        'r_pts': a_r_pts
+        'lt': lt, 'ht': ht, 'hr': hr,
+        'lt_idx': np.where(lt)[0], 'ht_idx': np.where(ht)[0], 'hr_idx': np.where(hr)[0],
+        'comp_time': tensors['comp_time'].cpu().numpy(),
+        # per second, on the real time between samples
+        'thrust': thrust, 'thrust_diff': np.gradient(thrust, t),
+        'b_rates': b_rates, 'b_rates_diff': np.gradient(b_rates, t, axis=0),
     }
 
-# ==============================================================================
-# HOVER / NON-MOVING INDICES PRINT
-# ==============================================================================
-print("\n=== Hover / Non-Moving Indices ===")
-m_hover_idx = np.where(~m_moving)[0]
-print(f"{master_name} (len={len(m_moving)}) -> idxs: {format_ranges(m_hover_idx)} are non moving")
+def error_to_master(run, master):
+    """Distance from each sample of run to where the master was at the same moment of the trajectory.
 
-for name, data in approx_data.items():
-    a_hover_idx = np.where(~data['moving'])[0]
-    print(f"{name} (len={len(data['moving'])}) -> idxs: {format_ranges(a_hover_idx)} are non moving")
-print("==================================\n")
+    Both clocks are read off the same reference, so the same time is the same point of the
+    reference path - also where the trajectory crosses itself. NaN outside the master's log.
+    """
+    master_at = interp_series(index_at(run['t'], master['t']), master['cur_pts'])
+    return np.linalg.norm(run['cur_pts'] - master_at, axis=1)
 
-# ==============================================================================
-# 3D PLOTTING (Plotly)
-# ==============================================================================
+def trace_color(i):
+    """The master is always blue; every approximation takes the next palette colour."""
+    return 'blue' if i == 0 else COLORS_2D[(i - 1) % len(COLORS_2D)]
+
 def apply_hover_mask(arr, mask):
     arr_masked = np.array(arr, dtype=float).copy()
     arr_masked[~mask] = np.nan
     return arr_masked
 
+# ==============================================================================
+# EXTRACT MASTER & APPROXIMATIONS
+# ==============================================================================
+datasets = load_datasets(file_list, DATASET_CONFIG)
+REF_CSV_POS, REF_CSV_VEL = load_reference_csv(REFERENCE_CSV)
+T_END = (len(REF_CSV_POS) - 1) * CSV_DT      # trajectory end on the clock [s]
+print(f"Datasets loaded... reference trajectory: {len(REF_CSV_POS)} rows, {T_END:.2f} s")
+
+runs = [extract_run(name, tensors) for name, tensors in datasets.items()]
+master, approximations = runs[0], runs[1:]
+master_core = master['core']
+
+for run in approximations:
+    run['err_to_master'] = error_to_master(run, master)
+
+# ==============================================================================
+# HOVER / NON-MOVING INDICES PRINT
+# ==============================================================================
+print("\n=== Hover / Non-Moving Indices ===")
+for run in runs:
+    hover_idx = np.where(~run['moving'])[0]
+    print(f"{run['name']} (len={len(run['moving'])}) -> idxs: {format_ranges(hover_idx)} are non moving")
+print("==================================\n")
+
+# ==============================================================================
+# 3D PLOTTING (Plotly)
+# ==============================================================================
+def plot_violations_3d(fig, run):
+    for key, color, _ in VIOLATIONS:
+        idx = run[key]
+        valid = idx[run['moving_padded'][idx]] if len(idx) > 0 else []
+        if len(valid) > 0:
+            fig.add_trace(go.Scatter3d(x=run['x'][valid], y=run['y'][valid], z=run['z'][valid], mode='markers',
+                marker=dict(symbol='square', size=MARKER_SIZE_3D, color=color, line=dict(color='black', width=1)), showlegend=False, hoverinfo='skip'))
+
 fig = go.Figure()
 
 fig.add_trace(go.Scatter3d(
-    x=apply_hover_mask(m_x_ref_arr, m_moving_padded), y=apply_hover_mask(m_y_ref_arr, m_moving_padded), z=apply_hover_mask(m_z_ref_arr, m_moving_padded),
+    x=apply_hover_mask(master['ref_x'], master['moving_padded']), y=apply_hover_mask(master['ref_y'], master['moving_padded']), z=apply_hover_mask(master['ref_z'], master['moving_padded']),
     mode='lines', line=dict(color='rgba(102,255,0,1)', width=2, dash='solid'), name='Reference Trajectory'
 ))
 
-fig.add_trace(go.Scatter3d(
-    x=apply_hover_mask(m_x_arr, m_moving_padded), y=apply_hover_mask(m_y_arr, m_moving_padded), z=apply_hover_mask(m_z_arr, m_moving_padded),
-    mode='lines',
-    line=dict(
-        color=apply_hover_mask(master_error, m_moving_padded),    
-        colorscale="Inferno", width=4, showscale=True, cmin=0, cmax=MAX_ERROR_THRESHOLD,      
-        colorbar=dict(title=f"Err: {master_core} to Ref", x=1.0, thickness=15) 
-    ), showlegend=False, name=f'{master_core}'
-))
+for i, run in enumerate(runs):
+    color, core = trace_color(i), run['core']
+    mask = run['moving_padded']
+    colorbar_x_pos = 1.0 if i == 0 else 1.2 + ((i - 1) * 0.2)
 
-fig.add_trace(go.Scatter3d(x=[None], y=[None], z=[None], mode='lines', line=dict(color='blue', width=4), showlegend=True, name=f'{master_core}'))
-
-m_idx_3d = np.arange(0, len(m_x_arr), ARROW_INTERVAL_3D)
-m_idx_3d = m_idx_3d[m_moving_padded[m_idx_3d]]  
-
-if len(m_idx_3d) > 0:
-    fig.add_trace(go.Cone(
-        x=m_x_arr[m_idx_3d], y=m_y_arr[m_idx_3d], z=m_z_arr[m_idx_3d], u=m_u[m_idx_3d], v=m_v[m_idx_3d], w=m_w[m_idx_3d],
-        sizemode="raw", sizeref=ARROW_SIZE_3D, anchor="tail", colorscale=[[0, 'blue'], [1, 'blue']], showscale=False, hoverinfo='skip', showlegend=False
-    ))
-
-def plot_violations_3d(fig, x, y, z, lt_idx, ht_idx, hr_idx, mask):
-    for idx, c in zip([lt_idx, ht_idx, hr_idx], [COLOR_LOW_T, COLOR_HIGH_T, COLOR_HIGH_R]):
-        valid = idx[mask[idx]] if len(idx) > 0 else []
-        if len(valid) > 0:
-            fig.add_trace(go.Scatter3d(x=x[valid], y=y[valid], z=z[valid], mode='markers',
-                marker=dict(symbol='square', size=MARKER_SIZE_3D, color=c, line=dict(color='black', width=1)), showlegend=False, hoverinfo='skip'))
-
-plot_violations_3d(fig, m_x_arr, m_y_arr, m_z_arr, m_lt_idx, m_ht_idx, m_hr_idx, m_moving_padded)
-
-for i, (name, data) in enumerate(approx_data.items()):
-    approx_core = get_core_name(name)
-    cone_color = COLORS_2D[i % len(COLORS_2D)] 
-    colorbar_x_pos = 1.2 + (i * 0.2)
-    a_moving_padded = get_padded_mask(data['moving'])
-    
     fig.add_trace(go.Scatter3d(
-        x=apply_hover_mask(data['x'], a_moving_padded), y=apply_hover_mask(data['y'], a_moving_padded), z=apply_hover_mask(data['z'], a_moving_padded),
+        x=apply_hover_mask(run['x'], mask), y=apply_hover_mask(run['y'], mask), z=apply_hover_mask(run['z'], mask),
         mode='lines',
         line=dict(
-            color=apply_hover_mask(data['error_to_ref'], a_moving_padded),    
-            colorscale="Inferno", width=4, showscale=True, cmin=0, cmax=MAX_ERROR_THRESHOLD,      
-            colorbar=dict(title=f"Err: {approx_core} to Ref", x=colorbar_x_pos, thickness=15) 
-        ), showlegend=False, name=f'{approx_core}'
+            color=apply_hover_mask(run['err_to_ref'], mask),
+            colorscale="Inferno", width=4, showscale=True, cmin=0, cmax=MAX_ERROR_THRESHOLD,
+            colorbar=dict(title=f"Err: {core} to Ref", x=colorbar_x_pos, thickness=15)
+        ), showlegend=False, name=f'{core}'
     ))
-    fig.add_trace(go.Scatter3d(x=[None], y=[None], z=[None], mode='lines', line=dict(color=cone_color, width=4), showlegend=True, name=f'{approx_core}'))
-    plot_violations_3d(fig, data['x'], data['y'], data['z'], data['lt_idx'], data['ht_idx'], data['hr_idx'], a_moving_padded)
-    
-    a_idx_3d = np.arange(0, len(data['x']), ARROW_INTERVAL_3D)
-    a_idx_3d = a_idx_3d[a_moving_padded[a_idx_3d]]
-    if len(a_idx_3d) > 0:
+    fig.add_trace(go.Scatter3d(x=[None], y=[None], z=[None], mode='lines', line=dict(color=color, width=4), showlegend=True, name=f'{core}'))
+
+    idx_3d = np.arange(0, len(run['x']), ARROW_INTERVAL_3D)
+    idx_3d = idx_3d[mask[idx_3d]]
+    if len(idx_3d) > 0:
         fig.add_trace(go.Cone(
-            x=data['x'][a_idx_3d], y=data['y'][a_idx_3d], z=data['z'][a_idx_3d], u=data['u'][a_idx_3d], v=data['v'][a_idx_3d], w=data['w'][a_idx_3d],
-            sizemode="raw", sizeref=ARROW_SIZE_3D, anchor="tail", colorscale=[[0, cone_color], [1, cone_color]], showscale=False, hoverinfo='skip', showlegend=False
+            x=run['x'][idx_3d], y=run['y'][idx_3d], z=run['z'][idx_3d], u=run['u'][idx_3d], v=run['v'][idx_3d], w=run['w'][idx_3d],
+            sizemode="raw", sizeref=ARROW_SIZE_3D, anchor="tail", colorscale=[[0, color], [1, color]], showscale=False, hoverinfo='skip', showlegend=False
         ))
 
-for flag_name, flag_color in [('Viol: Low Thrust', COLOR_LOW_T), ('Viol: High Thrust', COLOR_HIGH_T), ('Viol: High Rates', COLOR_HIGH_R)]:
+    plot_violations_3d(fig, run)
+
+for _, flag_color, flag_name in VIOLATIONS:
     fig.add_trace(go.Scatter3d(x=[None], y=[None], z=[None], mode='markers',
         marker=dict(symbol='square', size=MARKER_SIZE_3D, color=flag_color, line=dict(color='black', width=1)), showlegend=True, name=flag_name))
 
@@ -556,39 +667,33 @@ fig.write_html("trajectory_comparison.html", auto_open=False, include_plotlyjs='
 # ==============================================================================
 # 2D PLOTTING (Matplotlib)
 # ==============================================================================
+def plot_violations_2d(run):
+    for key, color, _ in VIOLATIONS:
+        idx = run[key]
+        valid = idx[run['moving_padded'][idx]] if len(idx) > 0 else []
+        if len(valid) > 0: plt.scatter(run['x'][valid], run['y'][valid], c=color, marker='s', s=MARKER_SIZE_2D, edgecolors='black', zorder=5)
+
 print("Generating 2D top-down vector graphic...")
 plt.figure(figsize=(10, 8))
 
-plt.plot(apply_hover_mask(m_x_ref_arr, m_moving_padded), apply_hover_mask(m_y_ref_arr, m_moving_padded), label='Reference', color='gray', linestyle='--', linewidth=2)
-plt.plot(apply_hover_mask(m_x_arr, m_moving_padded), apply_hover_mask(m_y_arr, m_moving_padded), label=f'{master_core}', color='blue', linewidth=2)
+plt.plot(apply_hover_mask(master['ref_x'], master['moving_padded']), apply_hover_mask(master['ref_y'], master['moving_padded']), label='Reference', color='gray', linestyle='--', linewidth=2)
 
-m_idx_2d = np.arange(0, len(m_x_arr), ARROW_INTERVAL_2D)
-m_idx_2d = m_idx_2d[m_moving_padded[m_idx_2d]]
-if len(m_idx_2d) > 0:
-    plt.quiver(m_x_arr[m_idx_2d], m_y_arr[m_idx_2d], m_u[m_idx_2d], m_v[m_idx_2d], color='blue', scale=ARROW_SCALE_2D, alpha=0.8, width=0.004, pivot='tail')
+for i, run in enumerate(runs):
+    color, mask = trace_color(i), run['moving_padded']
 
-def plot_violations_2d(x, y, lt_idx, ht_idx, hr_idx, mask):
-    for idx, c in zip([lt_idx, ht_idx, hr_idx], [COLOR_LOW_T, COLOR_HIGH_T, COLOR_HIGH_R]):
-        valid = idx[mask[idx]] if len(idx) > 0 else []
-        if len(valid) > 0: plt.scatter(x[valid], y[valid], c=c, marker='s', s=MARKER_SIZE_2D, edgecolors='black', zorder=5)
+    # the master is drawn slightly heavier than the approximations laid over it
+    plt.plot(apply_hover_mask(run['x'], mask), apply_hover_mask(run['y'], mask), label=f"{run['core']}", color=color,
+             linewidth=2 if i == 0 else 1.5, alpha=None if i == 0 else 0.8)
 
-plot_violations_2d(m_x_arr, m_y_arr, m_lt_idx, m_ht_idx, m_hr_idx, m_moving_padded)
+    idx_2d = np.arange(0, len(run['x']), ARROW_INTERVAL_2D)
+    idx_2d = idx_2d[mask[idx_2d]]
+    if len(idx_2d) > 0:
+        plt.quiver(run['x'][idx_2d], run['y'][idx_2d], run['u'][idx_2d], run['v'][idx_2d], color=color, scale=ARROW_SCALE_2D, alpha=0.8, width=0.004, pivot='tail')
 
-for i, (name, data) in enumerate(approx_data.items()):
-    c, approx_core = COLORS_2D[i % len(COLORS_2D)], get_core_name(name)
-    a_moving_padded = get_padded_mask(data['moving'])
-    
-    plt.plot(apply_hover_mask(data['x'], a_moving_padded), apply_hover_mask(data['y'], a_moving_padded), label=f'{approx_core}', color=c, linewidth=1.5, alpha=0.8)
-    plot_violations_2d(data['x'], data['y'], data['lt_idx'], data['ht_idx'], data['hr_idx'], a_moving_padded)
-             
-    a_idx_2d = np.arange(0, len(data['x']), ARROW_INTERVAL_2D)
-    a_idx_2d = a_idx_2d[a_moving_padded[a_idx_2d]]
-    if len(a_idx_2d) > 0:
-        plt.quiver(data['x'][a_idx_2d], data['y'][a_idx_2d], data['u'][a_idx_2d], data['v'][a_idx_2d], color=c, scale=ARROW_SCALE_2D, alpha=0.8, width=0.004, pivot='tail')
+    plot_violations_2d(run)
 
-plt.scatter([], [], c=COLOR_LOW_T, marker='s', s=MARKER_SIZE_2D, edgecolors='black', label='Viol: Low Thrust')
-plt.scatter([], [], c=COLOR_HIGH_T, marker='s', s=MARKER_SIZE_2D, edgecolors='black', label='Viol: High Thrust')
-plt.scatter([], [], c=COLOR_HIGH_R, marker='s', s=MARKER_SIZE_2D, edgecolors='black', label='Viol: High Rates')
+for _, flag_color, flag_name in VIOLATIONS:
+    plt.scatter([], [], c=flag_color, marker='s', s=MARKER_SIZE_2D, edgecolors='black', label=flag_name)
 
 plt.title('Top-Down Trajectory View (X-Y Plane)', fontsize=14)
 plt.xlabel('X Position (m)', fontsize=12)
@@ -600,151 +705,45 @@ plt.savefig("top_down_trajectories.svg", format='svg', bbox_inches='tight')
 print(f"Saved 2D plot as top_down_trajectories.svg")
 
 # ==============================================================================
-# Helper for Performance Plots
+# ALIGN APPROXIMATIONS ONTO THE MASTER TIMELINE (for the time-axis plots only)
 # ==============================================================================
-def moving_median(data, window):
-    if window % 2 == 0: window += 1  
-    pad, n, result = window // 2, len(data), np.zeros_like(data)
-    for i in range(n): result[i] = np.median(data[max(0, i - pad):min(n, i + pad + 1)])
-    return result
+print("Generating aligned performance and smoothness metrics...")
+
+# series that get resampled onto the master timeline; keys match the run dicts
+ALIGNED_KEYS = ['comp_time', 'thrust_diff', 'b_rates_diff', 'err_to_master', 'err_to_ref',
+                'vel_err', 'ome_err', 'att_err', 'head_err', 'tilt_err', 'cur_euler']
+
+m_start_move, m_end_move = get_window_bounds(master['t'], mode="padded")
+t_x_axis = master['t'][m_start_move:m_end_move]     # trajectory time [s], shared by every run
+
+aligned_approx = []
+for run in approximations:
+    aligned = {key: interp_series(index_at(t_x_axis, run['t']), run[key]) for key in ALIGNED_KEYS}
+    aligned['core'] = run['core']
+    aligned_approx.append(aligned)
 
 # ==============================================================================
 # PERFORMANCE METRICS PLOTTING
 # ==============================================================================
-print("Generating aligned performance and smoothness metrics...")
+def curves(key, window=None, include_master=True):
+    """Yield (label, colour, t, values) for the master and every approximation.
 
-m_moving_indices = np.where(m_moving)[0]
-if len(m_moving_indices) > 0:
-    m_first, m_last = m_moving_indices[0], m_moving_indices[-1]
-    m_start_move, m_end_move = max(0, m_first - HOVER_PAD_STEPS_START), min(len(m_moving), m_last + HOVER_PAD_STEPS_END)
-else:
-    m_first, m_last = 0, len(m_moving)
-    m_start_move, m_end_move = 0, len(m_moving)
+    Series are already cut to the plotting window, stripped of the NaNs the
+    alignment leaves outside a run's own span, and median filtered if asked.
+    """
+    if include_master:
+        yield master_core, trace_color(0), t_x_axis, smooth(master[key][m_start_move:m_end_move], window)
 
-m_x_axis = np.arange(m_start_move, m_end_move)
-t_x_axis = m_x_axis / 100.0  # Convert to Time (s)
-
-aligned_approx_data = {}
-for name, data in approx_data.items():
-    m_pts_moving = m_ref_pts[m_first : m_last + 1]
-    frac_a_moving = match_trajectories_kdtree(data['r_pts'], m_pts_moving)
-    
-    if m_first > m_start_move:
-        steps_back = np.arange(m_first - m_start_move, 0, -1)
-        padding_start = frac_a_moving[0] - steps_back
-    else:
-        padding_start = np.array([])
-        
-    if m_end_move > m_last + 1:
-        steps_forward = np.arange(1, m_end_move - m_last)
-        padding_end = frac_a_moving[-1] + steps_forward
-    else:
-        padding_end = np.array([])
-
-    fractional_a_idx = np.concatenate([padding_start, frac_a_moving, padding_end])
-    
-    a_comp, a_thrust = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-    a_br_x, a_br_y, a_br_z = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-    a_err_m, a_err_r = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-    a_err_vel, a_err_ome = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-    a_err_att, a_err_head, a_err_tilt = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-    
-    a_eu_r, a_eu_p, a_eu_y = np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan), np.full(len(m_x_axis), np.nan)
-
-    valid_a = ~np.isnan(fractional_a_idx)
-    a_idx_arr = np.arange(len(data['comp_time']))
-    
-    if np.any(valid_a):
-        a_comp[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['comp_time'], left=np.nan, right=np.nan)
-        a_thrust[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['thrust_diff'], left=np.nan, right=np.nan)
-        a_br_x[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 0], left=np.nan, right=np.nan)
-        a_br_y[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 1], left=np.nan, right=np.nan)
-        a_br_z[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['b_rates_diff'][:, 2], left=np.nan, right=np.nan)
-        
-        a_err_m[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['error_to_master'], left=np.nan, right=np.nan)
-        a_err_r[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['error_to_ref'], left=np.nan, right=np.nan)
-        
-        a_err_vel[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['vel_err'], left=np.nan, right=np.nan)
-        a_err_ome[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['ome_err'], left=np.nan, right=np.nan)
-        a_err_att[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['att_err'], left=np.nan, right=np.nan)
-        a_err_head[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['head_err'], left=np.nan, right=np.nan)
-        a_err_tilt[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['tilt_err'], left=np.nan, right=np.nan)
-
-        a_eu_r[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 0], left=np.nan, right=np.nan)
-        a_eu_p[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 1], left=np.nan, right=np.nan)
-        a_eu_y[valid_a] = np.interp(fractional_a_idx[valid_a], a_idx_arr, data['cur_euler'][:, 2], left=np.nan, right=np.nan)
-    
-    aligned_approx_data[name] = {
-        'comp': a_comp, 'thrust': a_thrust,
-        'b_rates': np.column_stack((a_br_x, a_br_y, a_br_z)),
-        'error_to_master': a_err_m, 'error_to_ref': a_err_r,
-        'vel_err': a_err_vel, 'ome_err': a_err_ome, 
-        'att_err': a_err_att, 'head_err': a_err_head, 'tilt_err': a_err_tilt,
-        'euler': np.column_stack((a_eu_r, a_eu_p, a_eu_y))
-    }
-
-
-# GRAPH: Euler Angles Tracking
-fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
-labels = ['Roll (rad)', 'Pitch (rad)', 'Yaw (rad)']
-
-for j in range(3):
-    m_ref_e_slice = np.unwrap(m_ref_euler[m_start_move:m_end_move, j])
-    m_cur_e_slice = np.unwrap(m_cur_euler[m_start_move:m_end_move, j])
-    
-    # Plot Reference
-    axs[j].plot(t_x_axis, m_ref_e_slice, label='Reference' if j==0 else "", color='black', linestyle='--', linewidth=1.5, alpha=0.8)
-    # Plot Master
-    axs[j].plot(t_x_axis, m_cur_e_slice, label=master_core if j==0 else "", color='blue', linewidth=1.5, alpha=0.8)
-    
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, core_name, valid = COLORS_2D[i % len(COLORS_2D)], get_core_name(name), ~np.isnan(aligned_data['euler'][:, 0]) 
-    if np.any(valid):
-        for j in range(3):
-            axs[j].plot(t_x_axis[valid], aligned_data['euler'][valid, j], label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
-
-for j in range(3): 
-    axs[j].set_ylabel(labels[j])
-    axs[j].grid(True, linestyle=':', alpha=0.7)
-    
-axs[2].set_xlabel("Time (s)")
-fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98))
-plt.tight_layout()
-axs[0].set_title("Euler Angles Tracking (Actual vs Reference)")
-plt.savefig("tracking_euler_angles.svg", format='svg', bbox_inches='tight')
-plt.close()
-
-
-# GRAPH 1: Computation Time
-plt.figure(figsize=(10, 4))
-m_comp_slice = m_comp_time[m_start_move:m_end_move]
-m_comp_filtered = moving_median(m_comp_slice, COMP_MEDIAN_WINDOW)
-plt.plot(t_x_axis, m_comp_filtered, label=master_core, color='blue', linewidth=1.5, alpha=0.9)
-
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['comp'])
-    if np.any(valid):
-        a_comp_filtered = moving_median(aligned_data['comp'][valid], COMP_MEDIAN_WINDOW)
-        plt.plot(t_x_axis[valid], a_comp_filtered, label=get_core_name(name), color=c, linewidth=1.5, alpha=0.9)
-
-plt.title(f'Computation Time (Median Filtered, Window={COMP_MEDIAN_WINDOW})'); plt.xlabel('Time (s)'); plt.ylabel('Computation time (\u03BCs)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
-plt.savefig("computation_time.svg", format='svg', bbox_inches='tight')
-
-# Shared Error plotting function 
-def plot_error_metric(master_slice, aligned_key, ylabel, title, filename):
-    plt.figure(figsize=(10, 4))
-    if SMOOTH_ERROR: master_slice = moving_median(master_slice, ERROR_MEDIAN_WINDOW)
-    
-    auc_master = np.trapezoid(master_slice, x=t_x_axis)
-    plt.plot(t_x_axis, master_slice, label=f'{master_core} (AUC: {auc_master:.2f})', color='blue', linewidth=1.5, alpha=0.9)
-
-    for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-        c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data[aligned_key])
+    for i, aligned in enumerate(aligned_approx, start=1):
+        values = aligned[key]
+        valid = ~np.isnan(values if values.ndim == 1 else values[:, 0])
         if np.any(valid):
-            a_err = aligned_data[aligned_key][valid]
-            if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
-            auc_val = np.trapezoid(a_err, x=t_x_axis[valid])
-            plt.plot(t_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
+            yield aligned['core'], trace_color(i), t_x_axis[valid], smooth(values[valid], window)
+
+def plot_error_metric(key, ylabel, title, filename, include_master=True):
+    plt.figure(figsize=(10, 4))
+    for label, color, t, err in curves(key, ERROR_MEDIAN_WINDOW if SMOOTH_ERROR else None, include_master):
+        plt.plot(t, err, label=f'{label} (AUC: {nan_safe_auc(err, t):.2f})', color=color, linewidth=1.5, alpha=0.9)
 
     plt.title(title)
     plt.xlabel('Time (s)')
@@ -754,67 +753,74 @@ def plot_error_metric(master_slice, aligned_key, ylabel, title, filename):
     plt.savefig(filename, format='svg', bbox_inches='tight')
     plt.close()
 
-title_suffix_err = f'{" (Median Filtered, Window=" + str(ERROR_MEDIAN_WINDOW) + ")" if SMOOTH_ERROR else ""}'
+# GRAPH: Euler Angles Tracking
+def plot_angle(ax, t, angle, **kwargs):
+    """An angle wrapped to [-pi, pi], the line broken where it wraps instead of drawn across the plot."""
+    a = wrap_angle(angle)
+    cut = np.flatnonzero(np.abs(np.diff(a)) > np.pi) + 1
+    ax.plot(np.insert(t, cut, np.nan), np.insert(a, cut, np.nan), **kwargs)
 
-# Approximation Error to Master
+fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+labels = ['Roll (rad)', 'Pitch (rad)', 'Yaw (rad)']
+
+for j in range(3):
+    plot_angle(axs[j], t_x_axis, master['ref_euler'][m_start_move:m_end_move, j], label='Reference' if j==0 else "", color='black', linestyle='--', linewidth=1.5, alpha=0.8)
+    plot_angle(axs[j], t_x_axis, master['cur_euler'][m_start_move:m_end_move, j], label=master_core if j==0 else "", color='blue', linewidth=1.5, alpha=0.8)
+
+for label, color, t, euler in curves('cur_euler', include_master=False):
+    for j in range(3):
+        plot_angle(axs[j], t, euler[:, j], label=label if j==0 else "", color=color, linewidth=1.0, alpha=0.8)
+
+for j in range(3):
+    axs[j].set_ylabel(labels[j])
+    if j == 1:      # Z-Y-X pitch only spans [-pi/2, pi/2]
+        axs[j].set_yticks([-np.pi / 2, -np.pi / 4, 0, np.pi / 4, np.pi / 2], ['-π/2', '-π/4', '0', 'π/4', 'π/2'])
+    else:
+        axs[j].set_yticks([-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi], ['-π', '-π/2', '0', 'π/2', 'π'])
+    axs[j].grid(True, linestyle=':', alpha=0.7)
+
+axs[2].set_xlabel("Time (s)")
+fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98))
+plt.tight_layout()
+axs[0].set_title("Euler Angles Tracking (Actual vs Reference)")
+plt.savefig("tracking_euler_angles.svg", format='svg', bbox_inches='tight')
+plt.close()
+
+# GRAPH 1: Computation Time
 plt.figure(figsize=(10, 4))
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['error_to_master'])
-    if np.any(valid):
-        a_err = aligned_data['error_to_master'][valid]
-        if SMOOTH_ERROR: a_err = moving_median(a_err, ERROR_MEDIAN_WINDOW)
-        auc_val = np.trapezoid(a_err, x=t_x_axis[valid])
-        plt.plot(t_x_axis[valid], a_err, label=f'{get_core_name(name)} (AUC: {auc_val:.2f})', color=c, linewidth=1.5, alpha=0.9)
-plt.title(f'Approximation Tracking Error Relative to {master_core}{title_suffix_err}'); plt.xlabel('Time (s)'); plt.ylabel('Error (m)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
-plt.savefig("tracking_error_to_master.svg", format='svg', bbox_inches='tight')
+for label, color, t, comp in curves('comp_time', COMP_MEDIAN_WINDOW):
+    plt.plot(t, comp, label=label, color=color, linewidth=1.5, alpha=0.9)
 
-# Path Error
-m_error_slice = np.array(master_error)[m_start_move:m_end_move]
-plot_error_metric(m_error_slice, 'error_to_ref', 'Error (m)', f'Tracking Path Error Relative to True Reference{title_suffix_err}', 'tracking_error_to_ref.svg')
+plt.title(f'Computation Time (Median Filtered, Window={COMP_MEDIAN_WINDOW})'); plt.xlabel('Time (s)'); plt.ylabel('Computation time (μs)'); plt.legend(loc='best'); plt.grid(True, linestyle=':', alpha=0.7)
+plt.savefig("computation_time.svg", format='svg', bbox_inches='tight')
 
-# Velocity Error 
-m_vel_slice = m_vel_err[m_start_move:m_end_move]
-plot_error_metric(m_vel_slice, 'vel_err', 'Velocity Error (m/s)', f'Velocity Error Relative to True Reference{title_suffix_err}', 'tracking_error_velocity.svg')
+# GRAPH 2: Tracking errors
+ERROR_SUFFIX = f" (Median Filtered, Window={ERROR_MEDIAN_WINDOW})" if SMOOTH_ERROR else ""
 
-# Body Rates Error 
-m_ome_slice = m_ome_err[m_start_move:m_end_move]
-plot_error_metric(m_ome_slice, 'ome_err', 'Body Rates Error (rad/s)', f'Body Rates Error Relative to True Reference{title_suffix_err}', 'tracking_error_body_rates.svg')
-
-# Total Attitude (Quaternion) Error
-m_att_slice = m_att_err[m_start_move:m_end_move]
-plot_error_metric(m_att_slice, 'att_err', 'Attitude Error (rad)', f'Total Attitude Error Relative to True Reference{title_suffix_err}', 'tracking_error_attitude.svg')
-
-# Heading (Yaw) Error
-m_head_slice = m_head_err[m_start_move:m_end_move]
-plot_error_metric(m_head_slice, 'head_err', 'Heading Error (rad)', f'Heading (Yaw) Error Relative to True Reference{title_suffix_err}', 'tracking_error_heading.svg')
-
-# Tilt (Roll/Pitch) Error
-m_tilt_slice = m_tilt_err[m_start_move:m_end_move]
-plot_error_metric(m_tilt_slice, 'tilt_err', 'Tilt Error (rad)', f'Attitude Error without Heading (Tilt Error){title_suffix_err}', 'tracking_error_tilt.svg')
-
-def get_robust_ylim(data_list, pct=99.5, margin=0.25):
-    all_data = np.concatenate([d[~np.isnan(d)] for d in data_list if len(d[~np.isnan(d)]) > 0])
-    if len(all_data) == 0: return None
-    max_normal = max(1e-4, np.percentile(np.abs(all_data), pct))
-    return -max_normal * (1.0 + margin), max_normal * (1.0 + margin)
+plot_error_metric('err_to_master', 'Error (m)', f'Approximation Tracking Error Relative to {master_core}{ERROR_SUFFIX}',
+                  'tracking_error_to_master.svg', include_master=False)
+plot_error_metric('err_to_ref', 'Error (m)', f'Tracking Path Error Relative to True Reference{ERROR_SUFFIX}',
+                  'tracking_error_to_ref.svg')
+plot_error_metric('vel_err', 'Velocity Error (m/s)', f'Velocity Error Relative to True Reference{ERROR_SUFFIX}',
+                  'tracking_error_velocity.svg')
+plot_error_metric('ome_err', 'Body Rates Error (rad/s)', f'Body Rates Error Relative to True Reference{ERROR_SUFFIX}',
+                  'tracking_error_body_rates.svg')
+plot_error_metric('att_err', 'Attitude Error (rad)', f'Total Attitude Error Relative to True Reference{ERROR_SUFFIX}',
+                  'tracking_error_attitude.svg')
+plot_error_metric('head_err', 'Heading Error (rad)', f'Heading (Yaw) Error Relative to True Reference{ERROR_SUFFIX}',
+                  'tracking_error_heading.svg')
+plot_error_metric('tilt_err', 'Tilt Error (rad)', f'Attitude Error without Heading (Tilt Error){ERROR_SUFFIX}',
+                  'tracking_error_tilt.svg')
 
 # GRAPH 3: Thrust Smoothness
 plt.figure(figsize=(10, 4))
-m_thrust_slice = m_thrust_diff[m_start_move:m_end_move]
-if SMOOTH_THRUST: m_thrust_slice = moving_median(m_thrust_slice, THRUST_MEDIAN_WINDOW)
-plt.plot(t_x_axis, m_thrust_slice, label=master_core, color='blue', linewidth=1.0, alpha=0.8)
-all_thrust_data = [m_thrust_slice]
+all_thrust_data = []
+for label, color, t, thr in curves('thrust_diff', THRUST_MEDIAN_WINDOW if SMOOTH_THRUST else None):
+    plt.plot(t, thr, label=label, color=color, linewidth=1.0, alpha=0.8)
+    all_thrust_data.append(thr)
 
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, valid = COLORS_2D[i % len(COLORS_2D)], ~np.isnan(aligned_data['thrust'])
-    if np.any(valid):
-        a_thr = aligned_data['thrust'][valid]
-        if SMOOTH_THRUST: a_thr = moving_median(a_thr, THRUST_MEDIAN_WINDOW)
-        plt.plot(t_x_axis[valid], a_thr, label=get_core_name(name), color=c, linewidth=1.0, alpha=0.8)
-        all_thrust_data.append(a_thr)
-
-title_thr = f'Thrust Output Smoothness'
-plt.xlabel('Time (s)'); plt.ylabel('d(Thrust) / dt'); plt.legend(loc='upper right', bbox_to_anchor=(0.99, 0.99)); plt.grid(True, linestyle=':', alpha=0.7)
+title_thr = 'Thrust Output Smoothness'
+plt.xlabel('Time (s)'); plt.ylabel('d(Thrust) / dt [1/s]'); plt.legend(loc='upper right', bbox_to_anchor=(0.99, 0.99)); plt.grid(True, linestyle=':', alpha=0.7)
 plt.title(title_thr); plt.savefig("thrust_smoothness_full.svg", format='svg', bbox_inches='tight')
 
 ylims = get_robust_ylim(all_thrust_data)
@@ -825,25 +831,15 @@ plt.title(title_thr + ' (Zoomed / Outliers Ignored)'); plt.savefig("thrust_smoot
 fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
 labels, all_brates_data = ['Roll', 'Pitch', 'Yaw'], [[], [], []]
 
-for j in range(3):
-    m_br_slice = m_b_rates_diff[m_start_move:m_end_move, j]
-    if SMOOTH_BRATES: m_br_slice = moving_median(m_br_slice, BRATES_MEDIAN_WINDOW)
-    axs[j].plot(t_x_axis, m_br_slice, label=master_core if j==0 else "", color='blue', linewidth=1.0, alpha=0.8)
-    all_brates_data[j].append(m_br_slice)
-    
-for i, (name, aligned_data) in enumerate(aligned_approx_data.items()):
-    c, core_name, valid = COLORS_2D[i % len(COLORS_2D)], get_core_name(name), ~np.isnan(aligned_data['b_rates'][:, 0]) 
-    if np.any(valid):
-        for j in range(3):
-            a_br_slice = aligned_data['b_rates'][valid, j]
-            if SMOOTH_BRATES: a_br_slice = moving_median(a_br_slice, BRATES_MEDIAN_WINDOW)
-            axs[j].plot(t_x_axis[valid], a_br_slice, label=core_name if j==0 else "", color=c, linewidth=1.0, alpha=0.8)
-            all_brates_data[j].append(a_br_slice)
+for label, color, t, b_rates in curves('b_rates_diff', BRATES_MEDIAN_WINDOW if SMOOTH_BRATES else None):
+    for j in range(3):
+        axs[j].plot(t, b_rates[:, j], label=label if j==0 else "", color=color, linewidth=1.0, alpha=0.8)
+        all_brates_data[j].append(b_rates[:, j])
 
-for j in range(3): axs[j].set_ylabel(f"d({labels[j]}) / dt"); axs[j].grid(True, linestyle=':', alpha=0.7)
+for j in range(3): axs[j].set_ylabel(f"d({labels[j]} rate) / dt [rad/s²]"); axs[j].grid(True, linestyle=':', alpha=0.7)
 axs[2].set_xlabel("Time (s)"); fig.legend(loc='upper right', bbox_to_anchor=(0.98, 0.98)); plt.tight_layout()
 
-title_br = f"Body Rates Output Smoothness"
+title_br = "Body Rates Output Smoothness"
 axs[0].set_title(title_br); plt.savefig("body_rates_smoothness_full.svg", format='svg', bbox_inches='tight')
 axs[0].set_title(title_br + " (Zoomed / Outliers Ignored)")
 for j in range(3):
@@ -852,41 +848,392 @@ for j in range(3):
 plt.savefig("body_rates_smoothness_zoomed.svg", format='svg', bbox_inches='tight'); plt.close()
 
 # ==============================================================================
-# SAVE COMPUTATION TIME STATS
+# SAVE STATS
 # ==============================================================================
-print("Saving computation time statistics...")
-with open("computation_time_stats.txt", "w") as f:
-    f.write("Computation Time Statistics:\n")
-    f.write("==============================\n")
-    
-    # Master dataset
-    m_avg = np.mean(m_comp_time)
-    m_med = np.median(m_comp_time)
-    m_max = np.max(m_comp_time)
-    m_var = np.var(m_comp_time)
-    m_top10_avg = np.mean(np.sort(m_comp_time)[-10:]) # Average of 10 highest
-    
-    f.write(f"{master_core}:\n")
-    f.write(f"  Average:     {m_avg:.2f} us\n")
-    f.write(f"  Median:      {m_med:.2f} us\n")
-    f.write(f"  Max:         {m_max:.2f} us\n")
-    f.write(f"  Variance:    {m_var:.2f} us^2\n")
-    f.write(f"  Top 10 Avg:  {m_top10_avg:.2f} us\n\n")
-    
-    # Approximation datasets
-    for name, data in approx_data.items():
-        a_core = get_core_name(name)
-        a_avg = np.mean(data['comp_time'])
-        a_med = np.median(data['comp_time'])
-        a_max = np.max(data['comp_time'])
-        a_var = np.var(data['comp_time'])
-        a_top10_avg = np.mean(np.sort(data['comp_time'])[-10:]) # Average of 10 highest
-        
-        f.write(f"{a_core}:\n")
-        f.write(f"  Average:     {a_avg:.2f} us\n")
-        f.write(f"  Median:      {a_med:.2f} us\n")
-        f.write(f"  Max:         {a_max:.2f} us\n")
-        f.write(f"  Variance:    {a_var:.2f} us^2\n")
-        f.write(f"  Top 10 Avg:  {a_top10_avg:.2f} us\n\n")
+# Every metric below is computed on each dataset's OWN timeline against the
+# ref_state its controller was actually tracking at that step (the path adherence
+# rows against the reference CSV). No cross-dataset interpolation is involved -
+# that is only used for plotting.
+#
+# Each sample is weighted by the time it stands for, read off the trajectory clock:
+# the logging rate differs between runs and even drifts within one, so a plain
+# per-sample mean over-weights whichever stretch happened to be logged faster.
+# AUC = sum(w * error) is the trapezoid integral over that real time.
+print("Saving statistics...")
 
+def series_stats(arr, w):
+    a = np.asarray(arr, dtype=float)
+    ok = ~np.isnan(a)
+    a, w = a[ok], w[ok]
+    if len(a) == 0 or w.sum() <= 0: return None
+    mean = float(np.average(a, weights=w))
+    return {
+        'n': len(a),
+        'mean': mean,
+        'median': weighted_percentile(a, w, 50),
+        'rms': float(np.sqrt(np.average(a**2, weights=w))),
+        'std': float(np.sqrt(np.average((a - mean)**2, weights=w))),
+        'max': float(np.max(a)),
+        'p95': weighted_percentile(a, w, 95),
+        'p99': weighted_percentile(a, w, 99),
+        'auc': float(np.sum(w * a)),
+    }
+
+def threshold_stats(arr, thr, w):
+    """Steps above thr, the time they cover, the time with data, and the longest stretch above it [s]."""
+    a = np.asarray(arr, dtype=float)
+    ok = ~np.isnan(a)
+    over = ok & (a > thr)
+    longest = run = 0.0
+    for flag, wk in zip(over, w):
+        run = run + wk if flag else 0.0
+        longest = max(longest, run)
+    return int(np.count_nonzero(over)), float(w[over].sum()), float(w[ok].sum()), longest
+
+def decompose_track_error(pos_err, ref_vel, min_speed=TRACK_FRAME_MIN_SPEED):
+    """Split the position error into a path frame built from the reference velocity.
+       along   (+) ahead of the reference / (-) lagging behind it
+       lateral (+) left of the reference path (horizontal, perpendicular to it)
+       vert    (+) above the reference path
+       Samples slower than min_speed have no defined path direction -> NaN."""
+    n = len(pos_err)
+    along, lateral, vert = (np.full(n, np.nan) for _ in range(3))
+
+    speed = np.linalg.norm(ref_vel, axis=1)
+    tang = np.zeros_like(ref_vel)
+    ok = speed >= min_speed
+    tang[ok] = ref_vel[ok] / speed[ok, None]
+
+    # horizontal normal; degenerate for a perfectly vertical path segment
+    lat_dir = np.cross(np.array([0.0, 0.0, 1.0]), tang)
+    lat_norm = np.linalg.norm(lat_dir, axis=1)
+    ok &= lat_norm > 1e-6
+    if not np.any(ok): return along, lateral, vert, ok
+
+    lat_dir[ok] /= lat_norm[ok, None]
+    vert_dir = np.cross(tang[ok], lat_dir[ok])
+
+    along[ok] = np.sum(pos_err[ok] * tang[ok], axis=1)
+    lateral[ok] = np.sum(pos_err[ok] * lat_dir[ok], axis=1)
+    vert[ok] = np.sum(pos_err[ok] * vert_dir, axis=1)
+    return along, lateral, vert, ok
+
+STATS_HEADER = (f"  {'':<18}{'mean':>9}{'median':>9}{'RMS':>9}{'std':>9}"
+                f"{'max':>9}{'p95':>9}{'p99':>9}{'AUC':>11}")
+
+def stats_row(label, s):
+    if s is None: return f"  {label:<18}(no data)"
+    return (f"  {label:<18}{s['mean']:9.4f}{s['median']:9.4f}{s['rms']:9.4f}{s['std']:9.4f}"
+            f"{s['max']:9.4f}{s['p95']:9.4f}{s['p99']:9.4f}{s['auc']:11.3f}")
+
+EFFORT_HEADER = f"  {'':<26}{'mean|.|':>12}{'RMS':>12}{'max|.|':>12}"
+
+def effort_stats(arr, w):
+    a = np.asarray(arr, dtype=float)
+    ok = ~np.isnan(a)
+    a, w = a[ok], w[ok]
+    if len(a) == 0 or w.sum() <= 0: return None
+    return {'mean_abs': float(np.average(np.abs(a), weights=w)),
+            'rms': float(np.sqrt(np.average(a**2, weights=w))),
+            'max_abs': float(np.max(np.abs(a)))}
+
+def effort_row(label, s):
+    if s is None: return f"  {label:<26}(no data)"
+    return f"  {label:<26}{s['mean_abs']:12.3f}{s['rms']:12.3f}{s['max_abs']:12.3f}"
+
+# Metric groups on the dashboard, in the order they appear in its sidebar.
+G_POS = "Position error"
+G_BIAS = "Position bias"
+G_EXC = "Error excursions"
+G_PATH = "Path-frame split"
+G_GEOM = "Path adherence (geometric)"
+G_SPEED = "Error vs reference speed"
+G_OTHER = "Other tracking errors"
+G_VIOL = "Constraint violations"
+G_EFFORT = "Control effort / smoothness"
+G_COMP = "Computation time"
+
+collector = StatsCollector(
+    title=f"Controller comparison - {master_core} vs " + ", ".join(r['core'] for r in approximations)
+          if approximations else f"Controller statistics - {master_core}",
+    subtitle=(f"{len(runs)} run(s) - window '{STATS_WINDOW}' (hover segments excluded) - "
+              f"time-weighted on the trajectory clock - every run scored against its own logged reference"),
+)
+
+win_lo, win_hi = window_span(STATS_WINDOW)
+lines = []
+lines.append("=" * 96)
+lines.append("TRACKING & PERFORMANCE STATISTICS")
+lines.append("=" * 96)
+lines.append(f"Reference:    each dataset's own logged ref_state (what its controller tracked)")
+lines.append(f"Path:         {os.path.basename(REFERENCE_CSV)}, every point ({len(REF_CSV_POS)} rows, {T_END:.2f} s)")
+lines.append(f"Window:       '{STATS_WINDOW}'" + ("" if STATS_WINDOW == "full" else
+             f"  t = {win_lo:.2f} .. {win_hi:.2f} s on the trajectory clock (0 = the reference leaves its start)"))
+lines.append(f"Time base:    read off the reference CSV row each sample was tracking (or the log's own timestamps)")
+lines.append(f"Statistics:   time-weighted - each sample counts for the time it covers, not 1/100 s")
+lines.append(f"AUC:          integral of the error over the window [unit * s], unsmoothed raw data")
+lines.append("")
+
+for run_idx, data in enumerate(runs):
+    core = data['core']
+    start, end = get_window_bounds(data['t'])
+    win = slice(start, end)
+    n_win = end - start
+    t_win = data['t'][win]
+    w = time_weights(t_win)                                 # [s] the time each sample stands for
+    seconds = float(t_win[-1] - t_win[0]) if n_win > 1 else 0.0
+    rate = (n_win - 1) / seconds if seconds > 0 else float('nan')
+
+    pos_err = np.asarray(data['pos_err_vec'])[win]          # signed (cur - ref) per axis
+    err_3d = np.linalg.norm(pos_err, axis=1)
+    err_xy = np.linalg.norm(pos_err[:, :2], axis=1)
+
+    light, dark = DASHBOARD_COLORS[run_idx % len(DASHBOARD_COLORS)]
+    collector.add_run(core, file=os.path.basename(data['name']), baseline=(run_idx == 0),
+                      light=light, dark=dark, samples=n_win, seconds=seconds,
+                      start=start, end=end, total=len(data['t']))
+
+    def emit(mid, label, values, *, group, unit, row_label, better='lower', help=None, run_help=None):
+        """One stats.txt row and the same numbers into the dashboard."""
+        stats = series_stats(values, w)
+        lines.append(stats_row(row_label, stats))
+        if stats is not None:
+            collector.metric(core, mid, stats, group=group, label=label, unit=unit,
+                             better=better, help=help, run_help=run_help)
+
+    lines.append("-" * 96)
+    lines.append(f"{data['core']}   [{os.path.basename(data['name'])}]")
+    lines.append(f"  steps {start}-{end} of {len(data['t'])}  ->  {n_win} samples, {seconds:.2f} s"
+                 f"  (t = {t_win[0]:.2f} .. {t_win[-1]:.2f} s, {rate:.1f} Hz on average, clock: {data['clock']})")
+    if abs(rate - 100.0) > 2.0:
+        collector.note(core, f"logged at {rate:.1f} Hz on average, not 100 Hz - every statistic is weighted "
+                             f"by the time each sample covers, so this does not skew them.")
+    if STATS_WINDOW != "full":
+        for gap, side in [(t_win[0] - win_lo, "starts"), (win_hi - t_win[-1], "ends")]:
+            if gap > 0.05:
+                msg = (f"the log {side} {gap:.2f} s inside the {win_lo:.2f} .. {win_hi:.2f} s window, so this run "
+                       f"covers less time than the others" + (" - lower its 'cut'" if side == "starts" else ""))
+                lines.append(f"  [!] {msg}")
+                collector.note(core, msg + ".")
+    lines.append("-" * 96)
+
+    lines.append("Position tracking error [m]")
+    lines.append(STATS_HEADER)
+    emit('pos_3d', "3D position error", err_3d, group=G_POS, unit='m', row_label="3D (x,y,z)",
+         help="Distance between the drone and the reference point it was tracking at that step.")
+    emit('pos_xy', "Horizontal position error", err_xy, group=G_POS, unit='m', row_label="horizontal (x,y)",
+         help="Position error with the altitude component removed.")
+    for j, axis in enumerate(['X', 'Y', 'Z']):
+        emit(f'pos_{axis.lower()}', f"{axis} error (absolute)", np.abs(pos_err[:, j]),
+             group=G_POS, unit='m', row_label=f"{axis} (abs)")
+    bias = np.average(pos_err, axis=0, weights=w)
+    lines.append(f"  bias (signed mean)  X: {bias[0]:+.4f}   Y: {bias[1]:+.4f}   Z: {bias[2]:+.4f}")
+    for j, axis in enumerate(['X', 'Y', 'Z']):
+        collector.metric(core, f'bias_{axis.lower()}', bias[j], group=G_BIAS, unit='m',
+                         label=f"{axis} bias", better='abs_lower',
+                         help="Signed mean of (actual - reference). A non-zero bias is a steady "
+                              "offset in one direction rather than symmetric noise.")
+    lines.append("")
+
+    lines.append(f"Time outside threshold (3D position error, {n_win} samples / {seconds:.2f} s in window)")
+    for thr in POS_ERROR_THRESHOLDS:
+        n_over, t_over, t_tot, longest = threshold_stats(err_3d, thr, w)
+        pct = 100.0 * t_over / t_tot if t_tot else 0.0
+        lines.append(f"  > {thr:.2f} m:{n_over:7d} steps ({pct:6.2f} % of the time)   {t_over:7.2f} s total"
+                     f"   longest run {longest:6.2f} s")
+        collector.metric(core, f'exc_pct_{thr}', pct, group=G_EXC, unit='%',
+                         label=f"Time spent above {thr:.2f} m error",
+                         help="Share of the window where the 3D position error exceeded the threshold.")
+        collector.metric(core, f'exc_run_{thr}', longest, group=G_EXC, unit='s',
+                         label=f"Longest single excursion above {thr:.2f} m",
+                         help="Longest uninterrupted stretch above the threshold - a few long "
+                              "excursions are a different failure from many short ones.")
+    lines.append("")
+
+    # Path-frame split: does the error come from lagging along the path, or from leaving it?
+    ref_vel = np.asarray(data['ref_vel_vec'])[win]
+    along, lateral, vert, track_ok = decompose_track_error(pos_err, ref_vel)
+    cross = np.sqrt(lateral**2 + vert**2)
+    track_pct = 100.0 * w[track_ok].sum() / w.sum() if w.sum() > 0 else 0.0
+    lines.append(f"Path-frame error split [m]  (|v_ref| >= {TRACK_FRAME_MIN_SPEED} m/s: "
+                 f"{track_pct:.1f} % of window)")
+    lines.append(STATS_HEADER)
+    PATH_HELP = ("The position error split in a frame built from the reference velocity, so you can "
+                 "tell 'behind on the path' apart from 'off the path'. Only samples with "
+                 f"|v_ref| >= {TRACK_FRAME_MIN_SPEED} m/s count - slower than that the path has no direction.")
+    coverage = f"{track_pct:.1f} % of the window is fast enough to score"
+    emit('track_along', "Along-track |error|", np.abs(along), group=G_PATH, unit='m',
+         row_label="along-track |e|", help=PATH_HELP, run_help=coverage)
+    emit('track_cross', "Cross-track |error|", cross, group=G_PATH, unit='m',
+         row_label="cross-track |e|", help=PATH_HELP, run_help=coverage)
+    emit('track_lateral', "Lateral |error|", np.abs(lateral), group=G_PATH, unit='m',
+         row_label="lateral |e|", help=PATH_HELP, run_help=coverage)
+    emit('track_vert', "Vertical |error|", np.abs(vert), group=G_PATH, unit='m',
+         row_label="vertical |e|", help=PATH_HELP, run_help=coverage)
+    if np.any(track_ok):
+        lines.append(f"  signed mean         along: {weighted_mean(along, w):+.4f} (+ ahead of ref / - lagging)"
+                     f"   lateral: {weighted_mean(lateral, w):+.4f} (+ left)   vertical: {weighted_mean(vert, w):+.4f} (+ above)")
+        for mid, label, arr in [('track_along_signed', "Along-track bias (+ ahead / - lagging)", along),
+                                ('track_lateral_signed', "Lateral bias (+ left of path)", lateral),
+                                ('track_vert_signed', "Vertical bias (+ above path)", vert)]:
+            collector.metric(core, mid, weighted_mean(arr, w), group=G_PATH, unit='m', label=label,
+                             better='abs_lower', help=PATH_HELP)
+    lines.append("")
+
+    # Pure path adherence: every sample projected onto the reference trajectory as a curve
+    # through all of its CSV points (not the control-rate ref_state samples), so being early
+    # or late costs nothing and only leaving the path does. Unlike the cross-track row above
+    # this is the true point-to-curve distance, with no timing and no curvature leaking into it.
+    path_dist = data['path_dist'][win]
+    path_off = data['path_off'][win]
+    path_off_xy = np.linalg.norm(path_off[:, :2], axis=1)
+
+    GEOM_HELP = ("Distance from the drone to the closest point on the reference trajectory, treating "
+                 "it as a curve through every CSV point and ignoring when the drone got there. This is "
+                 "the strict version of cross-track error: timing is removed, so a controller that lags "
+                 "but stays on the line scores well. The closest point is found by sliding along the "
+                 "path from where the reference was at that moment, so where the trajectory crosses or "
+                 "folds back on itself the match stays on the drone's own pass.")
+    MOVING_HELP = (GEOM_HELP + " This row is restricted to the same samples as the cross-track rows "
+                   f"(|v_ref| >= {TRACK_FRAME_MIN_SPEED} m/s), so the two are directly comparable; the "
+                   "full-window row above also contains the slow run-in and run-out.")
+    lines.append("Path adherence [m]  (distance to the reference path as a curve, timing removed)")
+    lines.append(STATS_HEADER)
+    emit('path_dist', "Distance to path (3D)", path_dist, group=G_GEOM, unit='m',
+         row_label="distance to path", help=GEOM_HELP)
+    emit('path_dist_moving', "Distance to path (moving only)", np.where(track_ok, path_dist, np.nan),
+         group=G_GEOM, unit='m', row_label="  ...moving only", help=MOVING_HELP, run_help=coverage)
+    emit('path_dist_xy', "Horizontal offset from path", path_off_xy, group=G_GEOM, unit='m',
+         row_label="horizontal offset", help=GEOM_HELP)
+    emit('path_dist_z', "Vertical offset from path", np.abs(path_off[:, 2]), group=G_GEOM, unit='m',
+         row_label="vertical offset", help=GEOM_HELP)
+    path_z_bias = weighted_mean(path_off[:, 2], w)
+    lines.append(f"  signed mean         vertical: {path_z_bias:+.4f} (+ above the path)")
+    collector.metric(core, 'path_dist_z_signed', path_z_bias, group=G_GEOM, unit='m',
+                     label="Vertical bias off the path (+ above)", better='abs_lower', help=GEOM_HELP)
+    lines.append("")
+
+    # Does the controller degrade specifically in the aggressive segments?
+    ref_speed = np.linalg.norm(ref_vel, axis=1)
+    lines.append("Position error vs reference speed")
+    if np.std(ref_speed) > 1e-9:
+        cov = np.cov(ref_speed, err_3d, aweights=w)
+        corr = float(cov[0, 1] / np.sqrt(cov[0, 0] * cov[1, 1]))
+        lines.append(f"  Pearson r (|v_ref| vs 3D error): {corr:+.3f}")
+        collector.metric(core, 'speed_corr', corr, group=G_SPEED, unit='', better='neutral',
+                         label="Correlation of error with reference speed",
+                         help="Pearson r between |v_ref| and the 3D position error. Near +1 the "
+                              "controller only struggles when the trajectory gets fast; near 0 the "
+                              "error is there regardless of speed.")
+    lines.append(f"  {'|v_ref| bin [m/s]':<22}{'time [s]':>9}{'mean':>9}{'median':>9}{'max':>9}{'p95':>9}")
+    for lo, hi in zip(SPEED_BINS[:-1], SPEED_BINS[1:]):
+        sel = (ref_speed >= lo) & (ref_speed < hi)
+        label = f"  {lo:4.1f} - {'inf' if np.isinf(hi) else f'{hi:4.1f}'}"
+        s = series_stats(np.where(sel, err_3d, np.nan), w)
+        if s is None:
+            lines.append(f"{label:<24}{0.0:9.2f}")
+            continue
+        t_bin = float(w[sel].sum())
+        lines.append(f"{label:<24}{t_bin:9.2f}{s['mean']:9.4f}{s['median']:9.4f}{s['max']:9.4f}{s['p95']:9.4f}")
+        bin_name = f"{lo:.1f}+ m/s" if np.isinf(hi) else f"{lo:.1f} - {hi:.1f} m/s"
+        collector.metric(core, f'speed_bin_{lo}',
+                         {k: s[k] for k in ('mean', 'median', 'p95', 'max')},
+                         group=G_SPEED, unit='m', label=f"3D error at {bin_name}",
+                         help="The same position error, bucketed by how fast the reference was "
+                              "moving - this is where an approximation usually gives up first.",
+                         run_help=f"{t_bin:.1f} s ({int(np.count_nonzero(sel))} samples) in this bucket")
+    lines.append("")
+
+    att_err_win = np.asarray(data['att_err'])[win]
+    lines.append("Other tracking errors")
+    lines.append(STATS_HEADER)
+    emit('err_vel', "Velocity error", np.asarray(data['vel_err'])[win], group=G_OTHER, unit='m/s',
+         row_label="velocity [m/s]", help="Norm of the velocity difference to the reference.")
+    emit('err_ome', "Body rates error", np.asarray(data['ome_err'])[win], group=G_OTHER, unit='rad/s',
+         row_label="body rates [rad/s]", help="Norm of the body-rate difference to the reference.")
+    emit('err_att', "Attitude error (total)", att_err_win, group=G_OTHER, unit='rad',
+         row_label="attitude [rad]", help="Full rotation angle between actual and reference attitude.")
+    emit('err_head', "Heading (yaw) error", np.asarray(data['head_err'])[win], group=G_OTHER, unit='rad',
+         row_label="heading [rad]", help="Yaw component alone.")
+    emit('err_tilt', "Tilt error (attitude without heading)", np.asarray(data['tilt_err'])[win],
+         group=G_OTHER, unit='rad', row_label="tilt [rad]",
+         help="Angle between the actual and reference body z-axes - the part of the attitude error "
+              "that actually steers the drone.")
+
+    # Reference channel sanity
+    n_bad_quat = int(np.count_nonzero(np.isnan(att_err_win)))
+    if n_bad_quat:
+        lines.append(f"  [!] {n_bad_quat} sample(s) dropped from the attitude rows: logged ref quaternion was not unit norm")
+        collector.note(core, f"{n_bad_quat} sample(s) dropped from the attitude metrics: the logged "
+                             f"reference quaternion was not unit norm.")
+    ref_ome_dead = weighted_mean(np.asarray(data['ref_ome_mag'])[win] < 1e-9, w)
+    if ref_ome_dead > 0.05:
+        lines.append(f"  Note: the reference tracker emits a zero body-rate reference ({100 * ref_ome_dead:.1f} % of the"
+                     f" window), so the body rates row measures |actual body rates| (aggressiveness), not a deviation")
+        collector.note(core, f"the reference tracker emits a zero body-rate reference for "
+                             f"{100 * ref_ome_dead:.1f} % of the window, so 'body rates error' measures "
+                             f"|actual body rates| (aggressiveness), not a deviation.")
+    lines.append("")
+
+    lines.append("Constraint violations (window)")
+    for label, key in [("low thrust", 'lt'), ("high thrust", 'ht'), ("high rates", 'hr')]:
+        flags = np.asarray(data[key], dtype=bool)[win]
+        n_flag = int(np.count_nonzero(flags))
+        t_flag = float(w[flags].sum())
+        pct_flag = 100.0 * t_flag / w.sum() if w.sum() > 0 else 0.0
+        lines.append(f"  {label:<14}{n_flag:7d} steps ({pct_flag:6.2f} % of the time)   {t_flag:7.2f} s")
+        collector.metric(core, f'viol_{key}', pct_flag,
+                         group=G_VIOL, unit='%', label=f"{label.capitalize()} violation",
+                         help="Share of the window the controller spent outside its command limits.",
+                         run_help=f"{n_flag} steps, {t_flag:.2f} s")
+    lines.append("")
+
+    # derivatives are taken on the real time between samples (see extract_run), already per second
+    lines.append("Control output effort / smoothness (raw, unsmoothed)")
+    lines.append(EFFORT_HEADER)
+
+    EFFORT_HELP = ("Rate of change of the command itself, raw and unsmoothed. High values mean a "
+                   "chattering output - the same tracking error bought with a rougher command.")
+
+    def emit_effort(mid, label, values, *, unit, row_label):
+        stats = effort_stats(values, w)
+        lines.append(effort_row(row_label, stats))
+        if stats is not None:
+            collector.metric(core, mid, stats, group=G_EFFORT, unit=unit, label=label, help=EFFORT_HELP,
+                             stats=['mean_abs', 'rms', 'max_abs'])
+
+    emit_effort('effort_thrust', "Thrust rate d(thrust)/dt", np.asarray(data['thrust_diff'])[win],
+                unit='1/s', row_label="d(thrust)/dt [1/s]")
+    br_diff = np.asarray(data['b_rates_diff'])[win]
+    for j, axis in enumerate(['roll', 'pitch', 'yaw']):
+        emit_effort(f'effort_{axis}', f"{axis.capitalize()} rate d({axis} rate)/dt", br_diff[:, j],
+                    unit='rad/s²', row_label=f"d({axis} rate)/dt [rad/s^2]")
+    lines.append("")
+
+    # per solve, not per second: every control step counts once, however long it covered
+    comp = np.asarray(data['comp_time'])[win]
+    lines.append("Computation time [us]")
+    lines.append(f"  Average:     {np.mean(comp):.2f} us")
+    lines.append(f"  Median:      {np.median(comp):.2f} us")
+    lines.append(f"  Max:         {np.max(comp):.2f} us")
+    lines.append(f"  Variance:    {np.var(comp):.2f} us^2")
+    lines.append(f"  P95 / P99:   {np.percentile(comp, 95):.2f} / {np.percentile(comp, 99):.2f} us")
+    lines.append(f"  Top 10 Avg:  {np.mean(np.sort(comp)[-10:]):.2f} us")
+    collector.metric(core, 'comp_time',
+                     {'mean': np.mean(comp), 'median': np.median(comp),
+                      'p95': np.percentile(comp, 95), 'p99': np.percentile(comp, 99),
+                      'max': np.max(comp), 'top10': np.mean(np.sort(comp)[-10:]), 'var': np.var(comp)},
+                     group=G_COMP, unit='µs', label="Computation time",
+                     help="Solver / inference time per control step. The tail (p99, max, top-10) is "
+                          "what decides whether the controller holds its rate, not the average.",
+                     stats=['mean', 'median', 'p95', 'p99', 'max', 'top10', 'var'])
+    lines.append("")
+
+report = "\n".join(lines)
+with open(STATS_FILENAME, "w") as f:
+    f.write(report + "\n")
+print(report)
+
+print(f"Statistics saved to {STATS_FILENAME}")
+print(f"Interactive comparison: {write_dashboard(collector, DASHBOARD_FILENAME)}")
 print("All plots generated and saved successfully!")
